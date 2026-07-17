@@ -15,7 +15,8 @@ min_battery_percent = 80
 poll_interval_s = 10
 
 [model]
-ds4_dir = "/Users/evintunador/dev/ds4"
+# multi-session fork (branch multi-session): pristine upstream is ~/dev/ds4
+ds4_dir = "/Users/evintunador/dev/ds4_custom"
 server_bin = "./ds4-server"
 model_file = "ds4flash.gguf"
 host = "127.0.0.1"
@@ -23,6 +24,9 @@ port = 8001          # red = 8001, yellow = 8002
 alt_port = 8002
 args = [
     "--metal", "--ctx", "100000",
+    # live KV session slots: interleaved conversations keep their KV resident
+    # instead of round-tripping through the disk cache
+    "--sessions", "4",
     # disk KV checkpoints: evicted conversation prefixes restore from SSD
     # instead of re-prefilling. NOTE: conversation-derived state on disk —
     # purge by deleting the kv-* dirs (see docs/OPERATIONS.md).

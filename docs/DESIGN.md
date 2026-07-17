@@ -114,11 +114,25 @@ surprise-reload the model.
 
 ## v2 roadmap notes (owner-confirmed facts)
 
-- Continuous batching in the engine: batch>1 slows MoE but does **not**
-  meaningfully increase memory; DeepSeek's MLA makes per-sequence KV caches
-  small. Plan: fork antirez/ds4 (clone to `~/dev/ds4_custom`, keep `~/dev/ds4`
-  pristine as fallback), reference implementation: `~/repos/evintunador/exo`.
-  Alternative path: port the ds4 engine into exo and switch to exo entirely.
+- Decided 2026-07-17: the exo/MLX path is REJECTED — ds4's model-specific
+  aggressive quant (81GB GGUF) is the only thing that fits Flash in 128GB
+  (MLX 8-bit is 155GB; 2bit-DQ unvalidated). v2 is a ds4 fork at
+  `~/dev/ds4_custom` (`~/dev/ds4` stays pristine), two phases:
+  - **Phase 1 (now): multiple in-RAM KV sessions**, serial decode kept.
+    A pool of live `ds4_session` slots (each owns its own Metal graph/KV;
+    engine already supports this) selected by prefix match; LRU slot spills
+    to the existing disk kvstore. Interleaved users stop paying disk
+    restore/re-prefill.
+  - **Phase 2 (later): continuous batching.** batch>1 slows MoE per-request
+    but does not meaningfully increase memory (MLA KV is small). Method:
+    build inference test data from real Claude Code conversation points; one
+    shared harness wraps every C kernel that lacks a batch dimension and
+    asserts the B=1 kernel's outputs EXACTLY match the batched kernel for
+    B=1..8 across data shuffles — numeric-tolerance parity only with the
+    owner's explicit per-case approval.
+- TODO: owner dashboard for activity history — a view over
+  `state_dir/usage.jsonl` (per-user requests, tokens, timings, status/gate
+  outcomes over time). Read-only; must not add any content logging.
 - ~~Disk-backed KV cache~~ shipped 2026-07-17 via upstream `--kv-disk-dir`
   (256GB): restoring beats re-prefill by ~165x on TTFT for a re-sent 1k
   prompt (0.02s vs 3.3s). What v2 still adds: multiple in-RAM KV sessions so
