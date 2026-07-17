@@ -28,7 +28,7 @@ args = [
     "--metal", "--ctx", "540000",
     # live KV session slots: interleaved conversations keep their KV resident
     # instead of round-tripping through the disk cache
-    "--sessions", "4",
+    "--sessions", "1",  # TEMPORARY control for 128k A/B; revert to 4 after
     # disk KV checkpoints: evicted conversation prefixes restore from SSD
     # instead of re-prefilling. NOTE: conversation-derived state on disk —
     # purge by deleting the kv-* dirs (see docs/OPERATIONS.md).
