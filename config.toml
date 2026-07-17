@@ -23,7 +23,9 @@ host = "127.0.0.1"
 port = 8001          # red = 8001, yellow = 8002
 alt_port = 8002
 args = [
-    "--metal", "--ctx", "100000",
+    # TEMPORARY: ctx raised from 100000 for 128k/512k long-context
+    # benchmarking; revert after (per-session KV buffers scale with ctx)
+    "--metal", "--ctx", "540000",
     # live KV session slots: interleaved conversations keep their KV resident
     # instead of round-tripping through the disk cache
     "--sessions", "4",
