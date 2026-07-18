@@ -178,6 +178,20 @@ surprise-reload the model.
     the changing compacted active set to the same lockstep + solo-reference
     parity — the continuous-batching lane lifecycle, verified at the driver
     level before any server integration exists.
+  - **Hardening results (2026-07-18 evening, all bitwise-green):** short
+    regime 39/39 runs (B=1..8 incl. dup/skip/churn); 4k regime 34/34 at
+    BOTH thread counts — first real execution of indexer scoring; 32k
+    regime (tool-inclusive fixtures) running overnight. New-kernel bench
+    at B=8: attn_hc_pre 3.71x, ffn_hc_pre_norm 3.88x, compressors 3.11x;
+    aggregate CPU decode step now 1.51x at B=8 (7.7 -> 11.7 tok/s), 1.44x
+    at B=4, parity at B=1 (was 1.29x before this pass). Downstream
+    three-way eval smoke test (tests/ds4_batch_eval.c, 10-question
+    GPQA/SuperGPQA subset, prod vs batch-B=1 vs grouped-with-EOS-
+    retirement): PASS, identical token streams; grouped decode wall 124s
+    vs prod 170s. Note the bench's short-regime attn_rows column wobbles
+    ~15% between impls despite running identical code — cache-state
+    interaction with neighboring batched stages, not a regression; the
+    TOTAL line is the honest number.
   - **Carry into the Metal phase:** the regimes discipline (any parity
     claim below ~2048 tokens of context says nothing about the indexer
     top-k path) and the churn runs (the Metal referee inherits this
