@@ -178,10 +178,15 @@ surprise-reload the model.
     the changing compacted active set to the same lockstep + solo-reference
     parity — the continuous-batching lane lifecycle, verified at the driver
     level before any server integration exists.
-  - **Hardening results (2026-07-18 evening, all bitwise-green):** short
+  - **Hardening results (2026-07-18 evening):** short
     regime 39/39 runs (B=1..8 incl. dup/skip/churn); 4k regime 34/34 at
-    BOTH thread counts — first real execution of indexer scoring; 32k
-    regime (tool-inclusive fixtures) running overnight. New-kernel bench
+    BOTH thread counts — first real execution of indexer scoring. The 32k
+    tool-inclusive regime was stopped by owner request after 1/4 30k-token
+    lanes (the completed lane took 6208.8s) so the machine could go onto
+    battery; no parity failure occurred, but 32k parity remains UNPROVEN and
+    deferred. The harness currently checkpoints only after all fixture lanes,
+    so that partial prefill is not resumable; add per-lane state checkpoints
+    before retrying another overnight run. New-kernel bench
     at B=8: attn_hc_pre 3.71x, ffn_hc_pre_norm 3.88x, compressors 3.11x;
     aggregate CPU decode step now 1.51x at B=8 (7.7 -> 11.7 tok/s), 1.44x
     at B=4, parity at B=1 (was 1.29x before this pass). Downstream
