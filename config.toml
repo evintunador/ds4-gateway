@@ -29,7 +29,9 @@ args = [
     "--metal", "--ctx", "1048576",
     # live KV session slots: interleaved conversations keep their KV resident
     # instead of round-tripping through the disk cache
-    "--sessions", "4",
+    # ~5GB dirty per ACTIVE slot (scratch + touched KV at 100k-scale convos);
+    # 6 slots ~= 30-40GB realistic worst case against the 60GB watchdog
+    "--sessions", "6",
     # disk KV checkpoints: evicted conversation prefixes restore from SSD
     # instead of re-prefilling. NOTE: conversation-derived state on disk —
     # purge by deleting the kv-* dirs (see docs/OPERATIONS.md).

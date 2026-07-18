@@ -130,6 +130,13 @@ surprise-reload the model.
     asserts the B=1 kernel's outputs EXACTLY match the batched kernel for
     B=1..8 across data shuffles — numeric-tolerance parity only with the
     owner's explicit per-case approval.
+- Known issues (2026-07-17, found during long-context benchmarking):
+  - Prompts around 512k tokens get `400 Bad Request` from ds4-server even
+    though the body (~3MB) is far under its 64MB cap — unexplained, needs
+    upstream investigation before anyone relies on >500k prompts.
+  - The gateway proxy's `sock_read=600` (server.py) kills any request whose
+    cold prefill stays silent >10 min. Measured: 128k prefill takes 10-19 min
+    (~115 tok/s at that depth). Raise it when big cold prompts become real.
 - TODO: owner dashboard for activity history — a view over
   `state_dir/usage.jsonl` (per-user requests, tokens, timings, status/gate
   outcomes over time). Read-only; must not add any content logging.
