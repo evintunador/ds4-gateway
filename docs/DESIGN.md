@@ -130,6 +130,43 @@ surprise-reload the model.
     asserts the B=1 kernel's outputs EXACTLY match the batched kernel for
     B=1..8 across data shuffles — numeric-tolerance parity only with the
     owner's explicit per-case approval.
+  - **Phase 2 CPU groundwork SHIPPED 2026-07-18** on fork branch
+    `continuous-batching` (worktree `~/dev/ds4_custom-batching`; live
+    service untouched, nothing merged or deployed). The harness above now
+    exists: `ds4_batch_decode.inc` decomposes CPU decode into a 15-stage
+    lane-batched driver mirroring the production layer code call-for-call;
+    `tests/ds4_batch_parity.c` is the referee — determinism self-check,
+    driver-equivalence vs the production B=1 path, per-stage bitwise
+    lockstep for B=1..8 across lane shuffles, end-to-end logits equality —
+    over 12 fixture lanes built from the owner's own Claude Code
+    transcripts (gitignored; `tests/batch-fixtures/extract_fixtures.py`),
+    with prefilled-KV state caching so a full run takes ~40s. Four batched
+    kernel families landed, all bitwise-exact vs B=1 (B=8 vs the naive
+    per-lane loop: q_proj 2.19x, kv_proj 5.2x, attn_out 1.81x, ffn_shared
+    2.59x, logits 1.81x, moe_routed 1.13x — MoE's fused down-accumulator
+    forces an order-preserving reduction, pinned with clang
+    `fp reassociate(off)`, clang-only guarded). Aggregate CPU decode step:
+    1.29x at B=8 (8.3 -> 10.6 tok/s), 1.33x at B=4, parity at B=1. The
+    recipe that held everywhere: per-lane prequant into the lane's own
+    scratch, walk weight rows once, per-lane dot through the exact *_one
+    helper (same call shape — load-bearing under -ffast-math),
+    ds4_parallel_for over output rows only. CPU numbers are semantic
+    validation, not the production win.
+  - **Phase 2 Metal plan (sketched 2026-07-18):** the CPU naive impls are
+    now a frozen bitwise reference; the Metal phase is a fresh effort, not a
+    port. (1) Batched decode in the Metal graph: lane-batched tensors with
+    per-lane KV bound from the `--sessions` slot pool; rework the
+    weight-streaming matvec shaders in `metal/` around the same
+    weights-read-once-across-lanes recipe the CPU kernels validated.
+    (2) Referee discipline carries over: the stage decomposition, fixtures,
+    and prefilled states are backend-agnostic; hold Metal batched outputs
+    to the CPU reference in lockstep — bitwise where the Metal path already
+    matches CPU, per-case owner-approved tolerances where it deliberately
+    does not. (3) Server integration = continuous batching proper:
+    ds4_server's worker loop admits/retires lanes mid-flight, session-pool
+    slots become decode lanes, gateway scheduler keeps slot affinity.
+    (4) Then the prefill de-prioritization TODO below (own Metal command
+    queue) rides on the same lane machinery.
 - Known issues (2026-07-17, found during long-context benchmarking):
   - ~~512k prompts get an unexplained 400~~ NOT REPRODUCED (2026-07-17):
     the planned 512k leg of that benchmark was never actually run (owner
