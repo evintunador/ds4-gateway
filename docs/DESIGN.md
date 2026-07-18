@@ -131,15 +131,35 @@ surprise-reload the model.
     B=1..8 across data shuffles — numeric-tolerance parity only with the
     owner's explicit per-case approval.
 - Known issues (2026-07-17, found during long-context benchmarking):
-  - Prompts around 512k tokens get `400 Bad Request` from ds4-server even
-    though the body (~3MB) is far under its 64MB cap — unexplained, needs
-    upstream investigation before anyone relies on >500k prompts.
-  - The gateway proxy's `sock_read=600` (server.py) kills any request whose
-    cold prefill stays silent >10 min. Measured: 128k prefill takes 10-19 min
-    (~115 tok/s at that depth). Raise it when big cold prompts become real.
-- TODO: owner dashboard for activity history — a view over
-  `state_dir/usage.jsonl` (per-user requests, tokens, timings, status/gate
-  outcomes over time). Read-only; must not add any content logging.
+  - ~~512k prompts get an unexplained 400~~ NOT REPRODUCED (2026-07-17):
+    the planned 512k leg of that benchmark was never actually run (owner
+    aborted it as too slow before sending); the earlier note describing an
+    observed 400 was wrong — no such request appears in any ds4-server log,
+    gateway usage.jsonl, or saved bench output from that session. Possibly a
+    separate ad-hoc probe outside the benchmark, but unconfirmed. No action
+    needed unless this recurs with an actual reproducible request.
+  - The gateway proxy's `sock_read` (server.py) kills any request whose cold
+    prefill stays silent too long. Cold prefill (nothing in RAM sessions or
+    the 256GB disk cache to restore from) happens in two real scenarios: (1)
+    a huge first message with no prior KV to restore, or (2) an old/rarely-
+    touched conversation whose KV was evicted from the disk cache entirely.
+    Measured: 128k prefill takes 10-19 min (~115 tok/s at that depth, still
+    slowly decaying with no data past 136k tokens). Raised 2026-07-17 to
+    14400s (4hr), a margin-padded extrapolation to 90% of --ctx at the
+    worst measured rate — not a measurement, since actually running a
+    944k-token prefill would monopolize the sole serial worker for that
+    same 4ish hours. Revisit once real large-context traffic gives an
+    actual data point.
+  - TODO (post Phase A continuous batching): huge cold prefills currently
+    monopolize the single serial worker for the full 14400s ceiling above,
+    blocking every other request. Once Phase A lands, also add prefill
+    de-prioritization — run a huge prefill on its own Metal command queue
+    (the Metal equivalent of a CUDA stream) so it can proceed concurrently
+    with normal-latency requests instead of blocking them.
+- ~~Owner dashboard for activity history~~ shipped 2026-07-17: `ds4ctl stats`
+  extended with per-user avg latency/TTFT, an `err` outcome bucket (502/other
+  — previously invisible), and `--recent N` for a chronological event
+  listing. Still read-only over `state_dir/usage.jsonl`; no content logging.
 - ~~Disk-backed KV cache~~ shipped 2026-07-17 via upstream `--kv-disk-dir`
   (256GB): restoring beats re-prefill by ~165x on TTFT for a re-sent 1k
   prompt (0.02s vs 3.3s). What v2 still adds: multiple in-RAM KV sessions so

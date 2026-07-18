@@ -39,11 +39,15 @@ section of [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Everyday commands (owner)
 
+`bin/ds4ctl` is symlinked at `~/.local/bin/ds4ctl` (already on PATH), so
+plain `ds4ctl ...` works from any directory too.
+
 ```sh
 bin/ds4ctl status              # power / gate / backend / queues / swap progress
 bin/ds4ctl off [--for 2h]      # stop the model, free ~81GB; auto-relaunch timer optional
 bin/ds4ctl on                  # reload now
-bin/ds4ctl stats [--days 7]    # peak hours, per-user tokens (content-free)
+bin/ds4ctl stats [--days 7] [--recent 10]   # peak hours, per-user tokens/timings,
+                                             # activity history (content-free)
 bin/ds4ctl weights [LOGIN N | LOGIN --clear]   # fairness weights, live, persistent
 bin/ds4ctl bench               # TTFT / decode-rate / footprint benchmark, saved as JSON
 ```

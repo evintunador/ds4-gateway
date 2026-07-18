@@ -115,8 +115,16 @@ class Gateway:
         return app
 
     async def _startup(self, app):
+        # sock_read must outlast the slowest real cold prefill: either a huge
+        # first message, or an old conversation whose KV fell out of the
+        # 256GB disk cache. Measured single-stream rate decays with depth and
+        # was still ~115 tok/s at ~128k under contention (see DESIGN.md); at
+        # 90% of --ctx (943718 tok) that's ~8207s. No data exists past 136k
+        # tokens (the rate was still slowly decaying there, not flattened),
+        # so this is an extrapolation with margin, not a measurement — revisit
+        # once real large-context traffic gives an actual data point.
         self.session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=None, sock_read=600))
+            timeout=aiohttp.ClientTimeout(total=None, sock_read=14400))
         self._bg.append(asyncio.create_task(self.power.run()))
         self._bg.append(asyncio.create_task(self.watchdog.run()))
         self._bg.append(asyncio.create_task(self._model_startup()))

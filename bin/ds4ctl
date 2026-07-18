@@ -9,7 +9,9 @@
   ds4ctl deploy [...]           blue/green gateway deploy (tools/deploy.py)
   ds4ctl promote                make the live release the boot version
   ds4ctl install-daemon         print (not run) the LaunchDaemon install commands
-  ds4ctl stats [--days 7]       aggregate usage: peak hours, tokens, per-user
+  ds4ctl stats [--days 7] [--recent 10]
+                                 aggregate usage + activity history: peak
+                                 hours, tokens, timings, per-user outcomes
   ds4ctl weights                show fairness weights
   ds4ctl weights LOGIN N        set a user's weight live (persists); --clear resets
   ds4ctl bench [...]            runtime benchmark (tools/bench.py)
@@ -82,7 +84,7 @@ def print_status(s: dict):
     print(f"scheduler  busy: {sched['busy_user'] or 'idle'}  queued: {queued}")
 
 
-def print_stats(status, days):
+def print_stats(status, days, recent=10):
     path = status.get("usage_log")
     if not path:
         sys.exit("gateway does not report a usage log (pre-3.5 release?)")
@@ -109,29 +111,46 @@ def print_stats(status, days):
     for e in events:
         u = users.setdefault(e.get("user", "?"),
                              {"reqs": 0, "ok": 0, "gated": 0, "throttled": 0,
-                              "pt": 0, "ct": 0, "est": False})
+                              "err": 0, "pt": 0, "ct": 0, "est": False,
+                              "lat_sum": 0.0, "lat_n": 0, "ttft_sum": 0.0, "ttft_n": 0})
         u["reqs"] += 1
         st = e.get("status", 0)
+        code = e.get("code")
         if 200 <= st < 300:
             u["ok"] += 1
-        elif e.get("code") in ("battery_gated", "manually_disabled"):
+        elif code in ("battery_gated", "manually_disabled", "model_loading", "model_stopped"):
             u["gated"] += 1
-        elif st == 429:
+        elif st == 429 or code == "queue_timeout":
+            # queue_full (429) and queue_timeout (504) are both "server was
+            # too busy", distinct from a genuine gate/error outcome
             u["throttled"] += 1
+        else:
+            # includes upstream_error (502) and any unrecognized status —
+            # must stay visible rather than silently vanishing from the table
+            u["err"] += 1
         u["pt"] += e.get("prompt_tokens") or 0
         u["ct"] += e.get("completion_tokens") or 0
         u["est"] = u["est"] or e.get("estimated", False)
+        if e.get("latency_s") is not None:
+            u["lat_sum"] += e["latency_s"]
+            u["lat_n"] += 1
+        if e.get("ttft_s") is not None:
+            u["ttft_sum"] += e["ttft_s"]
+            u["ttft_n"] += 1
         h = time.localtime(e["ts"]).tm_hour
         hours[h][0] += 1
         hours[h][1] += e.get("completion_tokens") or 0
 
     print(f"== usage, last {days:g} days ({len(events)} requests) ==")
-    print(f"{'user':<28} {'reqs':>6} {'ok':>6} {'gated':>6} {'429':>5} "
-          f"{'prompt tok':>11} {'compl tok':>10}")
+    print(f"{'user':<28} {'reqs':>6} {'ok':>6} {'gated':>6} {'busy':>5} {'err':>4} "
+          f"{'prompt tok':>11} {'compl tok':>10} {'avg lat':>8} {'avg ttft':>9}")
     for login, u in sorted(users.items(), key=lambda kv: -kv[1]["reqs"]):
         est = "~" if u["est"] else " "
+        avg_lat = f"{u['lat_sum'] / u['lat_n']:.2f}s" if u["lat_n"] else "-"
+        avg_ttft = f"{u['ttft_sum'] / u['ttft_n']:.2f}s" if u["ttft_n"] else "-"
         print(f"{login:<28} {u['reqs']:>6} {u['ok']:>6} {u['gated']:>6} "
-              f"{u['throttled']:>5} {u['pt']:>11} {est}{u['ct']:>9}")
+              f"{u['throttled']:>5} {u['err']:>4} {u['pt']:>11} {est}{u['ct']:>9} "
+              f"{avg_lat:>8} {avg_ttft:>9}")
     print("\nby local hour of day (# = requests):")
     peak = max(r for r, _ in hours) or 1
     for h in range(24):
@@ -143,6 +162,20 @@ def print_stats(status, days):
     print("peak hours: " + ", ".join(f"{h:02d}:00 ({hours[h][0]} reqs)"
                                      for h in top if hours[h][0]))
     print("('~' = streamed responses; completion tokens estimated from chunk counts)")
+
+    if recent:
+        print(f"\n== last {min(recent, len(events))} requests (activity history) ==")
+        print(f"{'when':<20} {'user':<20} {'status':>6} {'outcome':<20} "
+              f"{'prompt tok':>11} {'compl tok':>10} {'latency':>8}")
+        for e in sorted(events, key=lambda e: e.get("ts", 0))[-recent:]:
+            when = time.strftime("%m-%d %H:%M:%S", time.localtime(e.get("ts", 0)))
+            outcome = e.get("code") or ("ok" if 200 <= e.get("status", 0) < 300 else "?")
+            lat = f"{e['latency_s']:.2f}s" if e.get("latency_s") is not None else "-"
+            pt = e.get("prompt_tokens")
+            ct = e.get("completion_tokens")
+            print(f"{when:<20} {e.get('user', '?'):<20} {e.get('status', 0):>6} "
+                  f"{outcome:<20} {pt if pt is not None else '-':>11} "
+                  f"{ct if ct is not None else '-':>10} {lat:>8}")
 
 
 def main():
@@ -160,6 +193,8 @@ def main():
     sub.add_parser("install-daemon")
     stats = sub.add_parser("stats")
     stats.add_argument("--days", type=float, default=7)
+    stats.add_argument("--recent", type=int, default=10,
+                       help="also list the last N requests chronologically (0 to disable)")
     wts = sub.add_parser("weights")
     wts.add_argument("login", nargs="?")
     wts.add_argument("weight", nargs="?", type=float)
@@ -238,7 +273,7 @@ def main():
             mark = "  (runtime override)" if login in r.get("overrides", {}) else ""
             print(f"  {login}: {w}{mark}")
     elif args.cmd == "stats":
-        print_stats(status, args.days)
+        print_stats(status, args.days, args.recent)
 
 
 if __name__ == "__main__":
