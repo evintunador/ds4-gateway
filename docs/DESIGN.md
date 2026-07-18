@@ -152,6 +152,36 @@ surprise-reload the model.
     helper (same call shape — load-bearing under -ffast-math),
     ds4_parallel_for over output rows only. CPU numbers are semantic
     validation, not the production win.
+  - **Phase 2 hardening (2026-07-18, second pass):** gap review of the
+    groundwork found and fixed real referee weaknesses. (a) The harness
+    claimed B=1..8 but only ran powers of two; it now tests EVERY batch
+    size 1..bmax — odd lane counts are what continuous batching produces as
+    lanes retire, and 6 is the production slot count. (b) New per-B runs:
+    duplicate-fixture lanes (identical tokens -> maximal MoE expert
+    collision) and rotating NULL-logits lanes (the batched logits kernel's
+    skip/remap path had zero coverage). (c) Non-clang builds now #error on
+    the MoE reduction instead of silently compiling without the fp pin.
+    (d) `make batch-parity-check` + QA_BEFORE_RELEASES.md section 2b gate
+    the per-binary bitwise claim, at two thread counts. (e) The remaining
+    5 weight-streaming stages got batched kernels (HC pre both sides,
+    compressors, indexer) via `ds4_batch_control.inc`; the 5 stages left
+    naive (embed, attn_norm, rope_kv_push, attn_rows, ffn_post) have no
+    cross-lane-shareable reads — naive IS the batched form, documented in
+    ds4_batch_impls_best(). (f) CRITICAL find: the indexer top-k path is
+    dead code below ~2048 tokens of context (n_comp <= top_k 512 -> trivial
+    all-allowed mask), so ALL prior parity evidence for it was vacuous.
+    `tests/run_batch_parity_regimes.sh` now runs short + ~4k regimes (32k
+    opt-in via DS4_PARITY_32K=1); the 4k regime is what actually executes
+    indexer scoring.
+  - (g) Mid-flight lane join/retire is covered too: per-B "churn" runs
+    stagger lane joins across driver steps and retire lanes early, holding
+    the changing compacted active set to the same lockstep + solo-reference
+    parity — the continuous-batching lane lifecycle, verified at the driver
+    level before any server integration exists.
+  - **Carry into the Metal phase:** the regimes discipline (any parity
+    claim below ~2048 tokens of context says nothing about the indexer
+    top-k path) and the churn runs (the Metal referee inherits this
+    harness; keep both).
   - **Phase 2 Metal plan (sketched 2026-07-18):** the CPU naive impls are
     now a frozen bitwise reference; the Metal phase is a fresh effort, not a
     port. (1) Batched decode in the Metal graph: lane-batched tensors with
