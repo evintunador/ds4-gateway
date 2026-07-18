@@ -12,6 +12,15 @@ import json
 from aiohttp import web
 
 state = {"active": 0, "max_concurrent": 0, "served_users": []}
+_slots: dict[str, int] = {}  # convo head -> slot index, like multi-session ds4
+
+
+def _slot_for(body) -> int:
+    msgs = body.get("messages") or []
+    key = json.dumps(msgs[:2], sort_keys=True, default=str)[:4096]
+    if key not in _slots:
+        _slots[key] = len(_slots) % 6
+    return _slots[key]
 
 
 async def models(request):
@@ -26,8 +35,10 @@ async def chat(request):
     state["served_users"].append(body.get("user", "?"))
     try:
         await asyncio.sleep(float(request.headers.get("X-Mock-Delay", 0.2)))
+        slot = str(_slot_for(body))
         if body.get("stream"):
-            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream",
+                                               "X-DS4-Slot": slot})
             await resp.prepare(request)
             for tok in ["Hello", " from", " mock"]:
                 chunk = {"choices": [{"delta": {"content": tok}}]}
@@ -38,7 +49,8 @@ async def chat(request):
             return resp
         return web.json_response({"choices": [{"message": {
             "role": "assistant", "content": f"mock reply to {body.get('user', '?')}"}}],
-            "usage": {"prompt_tokens": 7, "completion_tokens": 5}})
+            "usage": {"prompt_tokens": 7, "completion_tokens": 5}},
+            headers={"X-DS4-Slot": slot})
     finally:
         state["active"] -= 1
 

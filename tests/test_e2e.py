@@ -89,6 +89,10 @@ async def admin(s, method, path, payload=None):
 async def run_tests():
     async with aiohttp.ClientSession() as s:
         print("== basic ==")
+        # pin power to a serving state so the suite passes on battery hosts;
+        # the power-gate section sets its own overrides
+        await admin(s, "POST", "/admin/power_override",
+                    {"on_ac": True, "percent": 100})
         st, body = await admin(s, "GET", "/admin/status")
         check("status endpoint", st == 200 and body["backend"]["state"] == "running", body)
 
@@ -112,8 +116,11 @@ async def run_tests():
         st, body = await chat(s, as_user(FRIEND))
         check("friend gated below 80% even on AC", st == 503, (st, body))
         await admin(s, "POST", "/admin/power_override", {"clear": True})
+        # re-pin to serving so the rest of the suite is host-independent
+        await admin(s, "POST", "/admin/power_override",
+                    {"on_ac": True, "percent": 100})
         st, _ = await chat(s, as_user(FRIEND))
-        check("friend restored after override cleared", st == 200, st)
+        check("friend restored after gate override lifted", st == 200, st)
 
         print("== manual disable ==")
         st, _ = await admin(s, "POST", "/admin/off")
@@ -167,6 +174,19 @@ async def run_tests():
             text = (await r.read()).decode()
             check("SSE stream proxied", r.status == 200 and "data: [DONE]" in text,
                   (r.status, text[:120]))
+
+        print("== slot affinity ==")
+        async with s.post(f"{GW}/v1/chat/completions", headers=as_user(FRIEND),
+                          json={"model": "x", "messages": [
+                              {"role": "user",
+                               "content": "affinity convo opener"}]}) as r:
+            check("slot header stripped from client response",
+                  r.status == 200 and "X-DS4-Slot" not in r.headers,
+                  dict(r.headers))
+        st, body = await admin(s, "GET", "/admin/status")
+        check("residency learned from backend slot header",
+              st == 200 and body["scheduler"].get("resident_slots"),
+              body.get("scheduler"))
 
         print("== usage metrics ==")
         st, body = await admin(s, "GET", "/admin/status")

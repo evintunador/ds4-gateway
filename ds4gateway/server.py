@@ -9,6 +9,7 @@ loopback connections (ds4ctl, local curl). Non-owner tailnet users are denied.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import signal
@@ -26,7 +27,21 @@ from .scheduler import FairScheduler, QueueFull, QueueTimeout
 from .watchdog import Watchdog
 
 _FORWARD_REQ_HEADERS = {"content-type", "accept"}
-_SKIP_RESP_HEADERS = {"transfer-encoding", "connection", "content-length", "content-encoding"}
+_SKIP_RESP_HEADERS = {"transfer-encoding", "connection", "content-length",
+                      "content-encoding", "x-ds4-slot"}
+
+
+def _convo_key(parsed) -> str | None:
+    """Stable in-memory identity for a conversation: hash of its opening
+    messages (system + first user turn survive replay unchanged across
+    turns). Never logged or persisted — used only for slot affinity."""
+    if not isinstance(parsed, dict):
+        return None
+    msgs = parsed.get("messages") or parsed.get("input")
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    head = json.dumps(msgs[:2], sort_keys=True, default=str)[:4096]
+    return hashlib.sha256(head.encode()).hexdigest()[:16]
 
 
 def _error(status: int, code: str, message: str, **extra) -> web.Response:
@@ -53,6 +68,8 @@ class Gateway:
             sticky_extra_turns=cfg.get("scheduler", "sticky_extra_turns", default=2),
             max_queued_per_user=cfg.get("scheduler", "max_queued_per_user", default=4),
             queue_timeout_s=cfg.get("scheduler", "queue_timeout_s", default=600),
+            affinity_extra_turns=cfg.get("scheduler", "affinity_extra_turns",
+                                         default=2),
         )
         self.watchdog = Watchdog(
             self,
@@ -254,6 +271,7 @@ class Gateway:
         arrived = time.time()
         body = await request.read()
         body_user = None
+        parsed = None
         if body:
             try:
                 parsed = json.loads(body)
@@ -289,8 +307,9 @@ class Gateway:
         if self.model.active.state != "running":
             return rejected(503, "model_stopped", "model server is not running")
 
+        convo_key = _convo_key(parsed) if is_inference else None
         try:
-            await self.sched.acquire(login)
+            await self.sched.acquire(login, convo_key)
         except QueueFull:
             return rejected(429, "queue_full",
                             f"user '{login}' already has the maximum number of queued requests")
@@ -298,13 +317,14 @@ class Gateway:
             return rejected(504, "queue_timeout", "request timed out waiting for a turn")
         wait_s = time.time() - arrived
         try:
-            return await self._forward(request, body, login, arrived, wait_s)
+            return await self._forward(request, body, login, arrived, wait_s,
+                                       convo_key)
         finally:
             self.sched.release(login)
 
     async def _forward(self, request: web.Request, body: bytes,
                        login: str = "?", arrived: float | None = None,
-                       wait_s: float = 0.0):
+                       wait_s: float = 0.0, convo_key: str | None = None):
         # resolve the active backend at dispatch time — a red/yellow swap may
         # have flipped the pointer while this request was queued
         url = self.model.active.base_url + request.path_qs
@@ -322,6 +342,12 @@ class Gateway:
                     request.method, url, headers=headers,
                     data=body if body else None) as upstream:
                 is_sse = "text/event-stream" in upstream.headers.get("Content-Type", "")
+                slot_hdr = upstream.headers.get("X-DS4-Slot")
+                if convo_key and slot_hdr is not None and upstream.status == 200:
+                    try:
+                        self.sched.note_slot(int(slot_hdr), convo_key)
+                    except ValueError:
+                        pass
                 resp = web.StreamResponse(status=upstream.status)
                 for k, v in upstream.headers.items():
                     if k.lower() not in _SKIP_RESP_HEADERS:
