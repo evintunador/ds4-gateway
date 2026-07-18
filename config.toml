@@ -23,12 +23,13 @@ host = "127.0.0.1"
 port = 8001          # red = 8001, yellow = 8002
 alt_port = 8002
 args = [
-    # TEMPORARY: ctx raised from 100000 for 128k/512k long-context
-    # benchmarking; revert after (per-session KV buffers scale with ctx)
-    "--metal", "--ctx", "540000",
+    # DSv4's trained max context. Per-session KV allocation scales with ctx
+    # (~1.93GB/100k, dirty on touch); worst case 4 full slots ~80GB would trip
+    # the 60GB watchdog by design.
+    "--metal", "--ctx", "1048576",
     # live KV session slots: interleaved conversations keep their KV resident
     # instead of round-tripping through the disk cache
-    "--sessions", "1",  # TEMPORARY control for 128k A/B; revert to 4 after
+    "--sessions", "4",
     # disk KV checkpoints: evicted conversation prefixes restore from SSD
     # instead of re-prefilling. NOTE: conversation-derived state on disk —
     # purge by deleting the kv-* dirs (see docs/OPERATIONS.md).
