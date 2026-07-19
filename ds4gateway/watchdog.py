@@ -78,6 +78,7 @@ class Watchdog:
                            f"{self.model_limit:.0f}MB; stopping and disabling "
                            "model (ds4ctl on to recover)")
                 await model.disable(None)
+                self.gw.sched.clear_slot_affinity()
         g = rss_mb(os.getpid())
         if g is not None and g > self.gateway_limit:
             self._note(f"gateway rss {g:.0f}MB > limit {self.gateway_limit:.0f}MB; exiting")

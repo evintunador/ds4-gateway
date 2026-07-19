@@ -4,12 +4,18 @@ Run:  uv run python tests/test_scheduler.py
 """
 
 import asyncio
+import json
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ds4gateway.scheduler import FairScheduler  # noqa: E402
+from ds4gateway.server import (Gateway, _convo_key,  # noqa: E402
+                               _scheduler_from_config)
+import ds4gateway.server as server_module  # noqa: E402
+from ds4gateway.watchdog import Watchdog  # noqa: E402
+import ds4gateway.watchdog as watchdog_module  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -26,10 +32,10 @@ def check(name, cond, detail=""):
 
 
 async def hold(sched, user, key, order, hold_s=0.01):
-    await sched.acquire(user, key)
+    lease = await sched.acquire(user, key)
     order.append(user)
     await asyncio.sleep(hold_s)
-    sched.release(user)
+    sched.release(lease)
 
 
 async def queue_three(sched, order, users):
@@ -92,6 +98,316 @@ def test_note_slot_dedupe():
     s.note_slot(2, "convoB")
     check("conversation lives in at most one slot",
           s._slot_convo == {1: "convoA", 2: "convoB"}, s._slot_convo)
+    s.clear_slot_affinity()
+    check("backend replacement clears slot affinity", not s._slot_convo,
+          s._slot_convo)
+
+
+class FakeConfig:
+    def __init__(self, raw):
+        self.raw = raw
+
+    def get(self, *keys, default=None):
+        value = self.raw
+        for key in keys:
+            if not isinstance(value, dict) or key not in value:
+                return default
+            value = value[key]
+        return value
+
+
+def test_capacity_config():
+    default = _scheduler_from_config(FakeConfig({}))
+    configured = _scheduler_from_config(
+        FakeConfig({"scheduler": {"capacity": 4}}))
+    check("scheduler config defaults capacity to one", default.capacity == 1,
+          default.capacity)
+    check("scheduler config accepts explicit capacity",
+          configured.capacity == 4, configured.capacity)
+
+
+def test_conversation_key_stability():
+    opening = [
+        {"role": "system", "content": "be concise"},
+        {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+    ]
+    grown = opening + [
+        {"role": "assistant", "content": "hi"},
+        {"role": "user", "content": "next question"},
+    ]
+    check("chat key remains stable as history grows",
+          _convo_key({"messages": opening}) == _convo_key({"messages": grown}))
+
+    anthropic_a = {"system": "be concise", "messages": opening[1:]}
+    anthropic_b = {"system": "be concise", "messages": grown[1:]}
+    check("top-level system and first user form stable key",
+          _convo_key(anthropic_a) == _convo_key(anthropic_b))
+
+    changed_user = [opening[0], {"role": "user", "content": "different"}]
+    check("different opening user messages do not alias",
+          _convo_key({"messages": opening}) !=
+          _convo_key({"messages": changed_user}))
+
+    response_a = {"conversation": "conv_123", "input": "new input"}
+    response_b = {"conversation": {"id": "conv_123"},
+                  "input": [{"role": "user", "content": "later"}]}
+    check("Responses conversation identifier is preserved across inputs",
+          _convo_key(response_a) == _convo_key(response_b))
+    check("Responses parent identifier excludes concurrent branches",
+          _convo_key({"previous_response_id": "resp_1", "input": "a"}) ==
+          _convo_key({"previous_response_id": "resp_1", "input": "b"}))
+
+
+class FakeRequest:
+    def __init__(self, name, payload):
+        self.name = name
+        self.path = "/v1/chat/completions"
+        self.path_qs = self.path
+        self.method = "POST"
+        self.headers = {}
+        self._body = json.dumps(payload).encode()
+
+    async def read(self):
+        return self._body
+
+
+async def test_handler_parallel_conversation_seam():
+    gateway = Gateway.__new__(Gateway)
+    gateway.owner = "owner"
+    gateway.sched = FairScheduler(capacity=2, sticky_extra_turns=0,
+                                  affinity_extra_turns=0, queue_timeout_s=5)
+    gateway.model = type("Model", (), {
+        "disabled": False,
+        "disabled_until": None,
+        "active": type("Active", (), {"state": "running"})(),
+    })()
+    gateway.power = type("Power", (), {"serving_allowed": True})()
+    gateway.usage = type("Usage", (), {"record": lambda *a, **k: None})()
+
+    started = {name: asyncio.Event() for name in ("a1", "b", "a2")}
+    finish = {name: asyncio.Event() for name in started}
+    keys = {}
+
+    async def forward(request, body, login, arrived, wait_s, convo_key):
+        keys[request.name] = convo_key
+        started[request.name].set()
+        await finish[request.name].wait()
+        return request.name
+
+    gateway._forward = forward
+    old_identify = server_module.identify
+
+    async def same_user(request, body_user):
+        return "alice", "tailscale"
+
+    server_module.identify = same_user
+    opening_a = {"messages": [{"role": "system", "content": "s"},
+                               {"role": "user", "content": "A"}]}
+    grown_a = {"messages": opening_a["messages"] +
+              [{"role": "assistant", "content": "answer"},
+               {"role": "user", "content": "followup"}]}
+    opening_b = {"messages": [{"role": "system", "content": "s"},
+                               {"role": "user", "content": "B"}]}
+    tasks = []
+    try:
+        tasks.append(asyncio.create_task(
+            gateway.h_proxy(FakeRequest("a1", opening_a))))
+        await asyncio.wait_for(started["a1"].wait(), 1)
+        tasks.append(asyncio.create_task(
+            gateway.h_proxy(FakeRequest("b", opening_b))))
+        await asyncio.wait_for(started["b"].wait(), 1)
+        tasks.append(asyncio.create_task(
+            gateway.h_proxy(FakeRequest("a2", grown_a))))
+        await asyncio.sleep(0)
+        check("same user can fill capacity with different conversations",
+              len(gateway.sched._active) == 2, gateway.sched.status())
+        check("handler keeps the same conversation excluded",
+              not started["a2"].is_set(), gateway.sched.status())
+
+        finish["b"].set()
+        await asyncio.wait_for(tasks[1], 1)
+        await asyncio.sleep(0)
+        check("free capacity does not bypass active conversation exclusion",
+              not started["a2"].is_set(), gateway.sched.status())
+        finish["a1"].set()
+        await asyncio.wait_for(tasks[0], 1)
+        await asyncio.wait_for(started["a2"].wait(), 1)
+        check("growing-history request starts after prior lease releases",
+              keys["a1"] == keys["a2"], keys)
+        finish["a2"].set()
+        await asyncio.wait_for(tasks[2], 1)
+        check("handler releases every exact lease", not gateway.sched._active,
+              gateway.sched.status())
+    finally:
+        server_module.identify = old_identify
+        for event in finish.values():
+            event.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_disable_lifecycle_clears_affinity():
+    class AdminRequest:
+        headers = {}
+        remote = "127.0.0.1"
+        can_read_body = False
+
+    class Model:
+        disabled = False
+
+        async def disable(self, duration):
+            self.disabled = True
+
+        def info(self):
+            return {"disabled": self.disabled}
+
+    gateway = Gateway.__new__(Gateway)
+    gateway.owner = "owner"
+    gateway.model = Model()
+    gateway.sched = FairScheduler()
+    gateway.sched.note_slot(2, "stale-conversation")
+    response = await gateway.h_off(AdminRequest())
+    check("administrative disable succeeds", response.status == 200,
+          response.status)
+    check("administrative disable clears slot affinity",
+          not gateway.sched._slot_convo, gateway.sched._slot_convo)
+
+
+async def test_watchdog_disable_clears_affinity():
+    class Model:
+        managed = True
+        swap_state = None
+        active = type("Active", (), {"pid": 12345})()
+
+        async def disable(self, duration):
+            self.active.pid = None
+
+    gateway = type("Gateway", (), {})()
+    gateway.model = Model()
+    gateway.sched = FairScheduler()
+    gateway.sched.note_slot(1, "stale-watchdog-conversation")
+    watchdog = Watchdog(gateway, model_footprint_mb=1,
+                        gateway_rss_mb=999999)
+    old_footprint = watchdog_module.footprint_mb
+    old_rss = watchdog_module.rss_mb
+    watchdog_module.footprint_mb = lambda pid: 2
+    watchdog_module.rss_mb = lambda pid: 0
+    try:
+        await watchdog._check()
+    finally:
+        watchdog_module.footprint_mb = old_footprint
+        watchdog_module.rss_mb = old_rss
+    check("watchdog disable clears slot affinity",
+          not gateway.sched._slot_convo, gateway.sched._slot_convo)
+
+
+async def test_capacity_and_exact_leases():
+    s = FairScheduler(capacity=3, sticky_extra_turns=0,
+                      affinity_extra_turns=0, queue_timeout_s=5)
+    leases = await asyncio.gather(
+        s.acquire("alice", "a"),
+        s.acquire("bob", "b"),
+        s.acquire("carol", None),
+    )
+    check("capacity grants three opaque leases", len(s._active) == 3,
+          s.status())
+
+    fourth = asyncio.create_task(s.acquire("dave", "d"))
+    await asyncio.sleep(0)
+    check("capacity blocks the fourth ticket", not fourth.done(), s.status())
+    s.release(leases[1])
+    lease4 = await asyncio.wait_for(fourth, 1)
+    check("releasing exact lease opens one slot",
+          set(s.status()["active"]) == {"alice", "carol", "dave"},
+          s.status())
+
+    try:
+        s.release(leases[1])
+    except ValueError:
+        double_rejected = True
+    else:
+        double_rejected = False
+    check("double release is rejected", double_rejected)
+    s.release(leases[0])
+    s.release(leases[2])
+    s.release(lease4)
+
+
+async def test_same_conversation_is_serialized():
+    s = FairScheduler(capacity=3, sticky_extra_turns=0,
+                      affinity_extra_turns=0, queue_timeout_s=5)
+    first = await s.acquire("alice", "shared")
+    blocked = asyncio.create_task(s.acquire("bob", "shared"))
+    independent = asyncio.create_task(s.acquire("carol", "other"))
+    unrestricted = asyncio.create_task(s.acquire("dave", None))
+    other, free = await asyncio.gather(independent, unrestricted)
+    await asyncio.sleep(0)
+    check("same non-null conversation cannot run concurrently",
+          not blocked.done(), s.status())
+    check("different and null conversations still fill capacity",
+          len(s._active) == 3, s.status())
+    s.release(first)
+    second = await asyncio.wait_for(blocked, 1)
+    check("blocked conversation runs after its exact lease releases",
+          second in s._active, s.status())
+    s.release(other)
+    s.release(free)
+    s.release(second)
+
+
+async def test_legacy_release_and_ambiguity():
+    serial = FairScheduler(queue_timeout_s=5)
+    await serial.acquire("alice", "a")
+    serial.release("alice")
+    check("capacity-1 release(user) remains compatible",
+          not serial._active, serial.status())
+
+    parallel = FairScheduler(capacity=2, queue_timeout_s=5)
+    a, b = await asyncio.gather(parallel.acquire("alice", "a"),
+                                parallel.acquire("alice", "b"))
+    try:
+        parallel.release("alice")
+    except ValueError:
+        ambiguous_rejected = True
+    else:
+        ambiguous_rejected = False
+    check("parallel same-user release requires exact lease", ambiguous_rejected)
+    parallel.release(a)
+    parallel.release(b)
+
+
+async def test_exclusive_swap_drains_capacity():
+    s = FairScheduler(capacity=2, sticky_extra_turns=0,
+                      affinity_extra_turns=0, queue_timeout_s=5)
+    a, b = await asyncio.gather(s.acquire("alice", "a"),
+                                s.acquire("bob", "b"))
+    swap_task = asyncio.create_task(s.acquire("__swap__"))
+    queued = asyncio.create_task(s.acquire("carol", "c"))
+    await asyncio.sleep(0)
+    check("swap request starts draining and blocks new dispatch",
+          s.status()["draining"] and not swap_task.done() and not queued.done(),
+          s.status())
+    s.release(a)
+    await asyncio.sleep(0)
+    check("exclusive waits for every active lease",
+          not swap_task.done() and not queued.done(), s.status())
+    s.release(b)
+    swap = await asyncio.wait_for(swap_task, 1)
+    check("swap owns scheduler exclusively",
+          list(s._active) == [swap] and not queued.done(), s.status())
+    s.release(swap)
+    after = await asyncio.wait_for(queued, 1)
+    check("normal dispatch resumes after swap", after in s._active, s.status())
+    s.release(after)
+
+
+def test_capacity_validation():
+    try:
+        FairScheduler(capacity=0)
+    except ValueError:
+        rejected = True
+    else:
+        rejected = False
+    check("capacity must be positive", rejected)
 
 
 def main():
@@ -99,6 +415,16 @@ def main():
     asyncio.run(test_affinity_disabled())
     asyncio.run(test_affinity_bound())
     test_note_slot_dedupe()
+    test_capacity_config()
+    test_conversation_key_stability()
+    asyncio.run(test_capacity_and_exact_leases())
+    asyncio.run(test_same_conversation_is_serialized())
+    asyncio.run(test_legacy_release_and_ambiguity())
+    asyncio.run(test_exclusive_swap_drains_capacity())
+    asyncio.run(test_handler_parallel_conversation_seam())
+    asyncio.run(test_disable_lifecycle_clears_affinity())
+    asyncio.run(test_watchdog_disable_clears_affinity())
+    test_capacity_validation()
     print(f"\n{PASS} passed, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
 

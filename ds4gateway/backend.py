@@ -310,24 +310,26 @@ class ModelManager:
             yellow = self._make(cfg, other, extra_args=streaming_args)
             await yellow.start()
             self.swap_state = f"phase1: flipping traffic to :{other}"
-            await sched.acquire("__swap__")
+            swap_lease = await sched.acquire("__swap__")
             try:
                 self.active = yellow
+                sched.clear_slot_affinity()
                 self._save_state()
             finally:
-                sched.release("__swap__")
+                sched.release(swap_lease)
             self.swap_state = f"phase1: stopping old instance on :{old.port}"
             await old.stop()
             self.swap_state = f"phase2: starting resident instance on :{old.port}"
             resident = self._make(cfg, old.port)
             await resident.start()
             self.swap_state = f"phase2: flipping traffic to :{old.port}"
-            await sched.acquire("__swap__")
+            swap_lease = await sched.acquire("__swap__")
             try:
                 self.active = resident
+                sched.clear_slot_affinity()
                 self._save_state()
             finally:
-                sched.release("__swap__")
+                sched.release(swap_lease)
             self.swap_state = f"phase2: stopping streaming instance on :{other}"
             await yellow.stop()
             self.cfg = cfg

@@ -32,16 +32,63 @@ _SKIP_RESP_HEADERS = {"transfer-encoding", "connection", "content-length",
 
 
 def _convo_key(parsed) -> str | None:
-    """Stable in-memory identity for a conversation: hash of its opening
-    messages (system + first user turn survive replay unchanged across
-    turns). Never logged or persisted — used only for slot affinity."""
+    """Return a stable, non-persisted identity for backend slot affinity."""
     if not isinstance(parsed, dict):
         return None
-    msgs = parsed.get("messages") or parsed.get("input")
+
+    # Responses conversations provide a stronger identity than replayed
+    # input.  `previous_response_id` is also useful for excluding concurrent
+    # branches from the same parent response when no conversation is present.
+    conversation = parsed.get("conversation") or parsed.get("conversation_id")
+    if isinstance(conversation, dict):
+        conversation = conversation.get("id")
+    if isinstance(conversation, str) and conversation:
+        source = {"responses_conversation": conversation}
+        canonical = json.dumps(source, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+    previous = parsed.get("previous_response_id")
+    if isinstance(previous, str) and previous:
+        source = {"previous_response_id": previous}
+        canonical = json.dumps(source, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+    msgs = parsed.get("messages")
+    if not isinstance(msgs, list):
+        msgs = parsed.get("input")
     if not isinstance(msgs, list) or not msgs:
         return None
-    head = json.dumps(msgs[:2], sort_keys=True, default=str)[:4096]
-    return hashlib.sha256(head.encode()).hexdigest()[:16]
+
+    system = []
+    if parsed.get("system") is not None:
+        system.append({"role": "system", "content": parsed["system"]})
+    first_user = None
+    for msg in msgs:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "user":
+            first_user = msg.get("content")
+            break
+        if role in ("system", "developer"):
+            system.append({"role": role, "content": msg.get("content")})
+    if first_user is None:
+        return None
+    opening = {"system": system, "first_user": first_user}
+    canonical = json.dumps(opening, sort_keys=True, separators=(",", ":"),
+                           default=str)[:4096]
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+def _scheduler_from_config(cfg) -> FairScheduler:
+    return FairScheduler(
+        weights=cfg.get("scheduler", "weights", default={}),
+        default_weight=cfg.get("scheduler", "default_weight", default=1),
+        sticky_extra_turns=cfg.get("scheduler", "sticky_extra_turns", default=2),
+        max_queued_per_user=cfg.get("scheduler", "max_queued_per_user", default=4),
+        queue_timeout_s=cfg.get("scheduler", "queue_timeout_s", default=600),
+        affinity_extra_turns=cfg.get("scheduler", "affinity_extra_turns", default=2),
+        capacity=cfg.get("scheduler", "capacity", default=1),
+    )
 
 
 def _error(status: int, code: str, message: str, **extra) -> web.Response:
@@ -62,15 +109,7 @@ class Gateway:
             poll_interval_s=cfg.get("power", "poll_interval_s", default=10),
         )
         self.model = ModelManager(cfg, run_dir)
-        self.sched = FairScheduler(
-            weights=cfg.get("scheduler", "weights", default={}),
-            default_weight=cfg.get("scheduler", "default_weight", default=1),
-            sticky_extra_turns=cfg.get("scheduler", "sticky_extra_turns", default=2),
-            max_queued_per_user=cfg.get("scheduler", "max_queued_per_user", default=4),
-            queue_timeout_s=cfg.get("scheduler", "queue_timeout_s", default=600),
-            affinity_extra_turns=cfg.get("scheduler", "affinity_extra_turns",
-                                         default=2),
-        )
+        self.sched = _scheduler_from_config(cfg)
         self.watchdog = Watchdog(
             self,
             interval_s=cfg.get("watchdog", "interval_s", default=30),
@@ -220,6 +259,7 @@ class Gateway:
             await self.model.disable(duration)
         except RuntimeError as e:
             return _error(409, "busy", str(e))
+        self.sched.clear_slot_affinity()
         return web.json_response({"ok": True, "backend": self.model.info()})
 
     async def h_power_override(self, request):
@@ -267,7 +307,7 @@ class Gateway:
         deadline = time.time() + 60
         while time.time() < deadline:
             s = self.sched.status()
-            if s["busy_user"] is None and not s["queued"]:
+            if not s["active"] and not s["queued"]:
                 break
             await asyncio.sleep(0.5)
         print(f"[gateway] {self.color} exiting after graceful drain")
@@ -317,7 +357,7 @@ class Gateway:
 
         convo_key = _convo_key(parsed) if is_inference else None
         try:
-            await self.sched.acquire(login, convo_key)
+            lease = await self.sched.acquire(login, convo_key)
         except QueueFull:
             return rejected(429, "queue_full",
                             f"user '{login}' already has the maximum number of queued requests")
@@ -328,7 +368,7 @@ class Gateway:
             return await self._forward(request, body, login, arrived, wait_s,
                                        convo_key)
         finally:
-            self.sched.release(login)
+            self.sched.release(lease)
 
     async def _forward(self, request: web.Request, body: bytes,
                        login: str = "?", arrived: float | None = None,

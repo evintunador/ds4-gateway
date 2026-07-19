@@ -1,7 +1,6 @@
-"""Weighted fair queuing over a serial backend.
+"""Weighted fair queuing over a capacity-limited backend.
 
-ds4-server executes one request at a time (single graph worker), so fairness
-means deciding whose queued request goes next. Stride scheduling: each
+Stride scheduling decides whose queued request gets each available slot: each
 dispatch charges the user pass-value inversely proportional to their weight,
 and the lowest pass goes next. A bounded stickiness bonus lets the same user
 take a couple of consecutive turns to exploit ds4-server's single shared KV
@@ -31,28 +30,40 @@ class QueueTimeout(Exception):
 
 
 class _Ticket:
-    __slots__ = ("event", "abandoned", "convo_key")
+    """Opaque acquisition lease.  Only identity is meaningful to callers."""
 
-    def __init__(self, convo_key: str | None = None):
+    __slots__ = ("event", "abandoned", "convo_key", "user", "exclusive")
+
+    def __init__(self, user: str, convo_key: str | None = None,
+                 exclusive: bool = False):
         self.event = asyncio.Event()
         self.abandoned = False
         self.convo_key = convo_key
+        self.user = user
+        self.exclusive = exclusive
 
 
 class FairScheduler:
     def __init__(self, weights: dict[str, float] | None = None, default_weight: float = 1,
                  sticky_extra_turns: int = 2, max_queued_per_user: int = 4,
-                 queue_timeout_s: float = 600, affinity_extra_turns: int = 2):
+                 queue_timeout_s: float = 600, affinity_extra_turns: int = 2,
+                 capacity: int = 1):
+        if capacity < 1:
+            raise ValueError("capacity must be at least 1")
         self.weights = dict(weights or {})
         self.default_weight = default_weight
         self.sticky_extra = sticky_extra_turns
         self.affinity_extra = affinity_extra_turns
         self.max_queued = max_queued_per_user
         self.timeout = queue_timeout_s
+        self.capacity = capacity
         self._queues: dict[str, deque[_Ticket]] = {}
         self._passes: dict[str, float] = {}
         self._vtime = 0.0
-        self._busy_user: str | None = None
+        self._active: dict[_Ticket, str] = {}
+        self._active_convos: set[str] = set()
+        self._exclusive_active: _Ticket | None = None
+        self._draining = False
         self._last_user: str | None = None
         self._sticky_used = 0
         self._affinity_used = 0
@@ -66,18 +77,31 @@ class FairScheduler:
                 del self._slot_convo[s]
         self._slot_convo[slot] = convo_key
 
-    def _head_key(self, user: str) -> str | None:
+    def clear_slot_affinity(self):
+        """Forget slot residency after the serving backend is replaced."""
+        self._slot_convo.clear()
+
+    def _eligible(self, ticket: _Ticket, exclusive: bool) -> bool:
+        if ticket.abandoned or ticket.exclusive != exclusive:
+            return False
+        return ticket.convo_key is None or ticket.convo_key not in self._active_convos
+
+    def _head_ticket(self, user: str, exclusive: bool = False) -> _Ticket | None:
         for t in self._queues.get(user, ()):
-            if not t.abandoned:
-                return t.convo_key
+            if self._eligible(t, exclusive):
+                return t
         return None
+
+    def _head_key(self, user: str, exclusive: bool = False) -> str | None:
+        ticket = self._head_ticket(user, exclusive)
+        return ticket.convo_key if ticket else None
 
     def weight(self, user: str) -> float:
         return max(float(self.weights.get(user, self.default_weight)), 0.001)
 
-    def _pick(self) -> str | None:
+    def _pick(self, exclusive: bool = False) -> str | None:
         self._pick_was_affinity = False
-        pending = [u for u, q in self._queues.items() if q]
+        pending = [u for u in self._queues if self._head_ticket(u, exclusive)]
         if not pending:
             return None
         if (self._last_user in pending and len(pending) > 1
@@ -87,58 +111,138 @@ class FairScheduler:
         if self.affinity_extra > 0 and self._affinity_used < self.affinity_extra:
             resident = set(self._slot_convo.values())
             if resident:
-                affine = [u for u in pending if self._head_key(u) in resident]
+                affine = [u for u in pending
+                          if self._head_key(u, exclusive) in resident]
                 if affine and strict not in affine:
                     self._pick_was_affinity = True
                     return min(affine,
                                key=lambda u: self._passes.get(u, self._vtime))
         return strict
 
+    def _has_pending_exclusive(self) -> bool:
+        return any(self._head_ticket(user, True) is not None
+                   for user in self._queues)
+
+    def _grant(self, user: str, ticket: _Ticket):
+        self._sticky_used = self._sticky_used + 1 if user == self._last_user else 0
+        self._affinity_used = (self._affinity_used + 1
+                               if self._pick_was_affinity else 0)
+        self._vtime = self._passes.get(user, self._vtime)
+        self._passes[user] = self._vtime + _STRIDE_BASE / self.weight(user)
+        self._queues[user].remove(ticket)
+        self._active[ticket] = user
+        if ticket.convo_key is not None:
+            self._active_convos.add(ticket.convo_key)
+        self._last_user = user
+        ticket.event.set()
+
     def _maybe_dispatch(self):
-        while self._busy_user is None:
+        if self._exclusive_active is not None:
+            return
+
+        if self._draining:
+            if self._active:
+                return
+            user = self._pick(exclusive=True)
+            if user is None:
+                self._draining = False
+            else:
+                ticket = self._head_ticket(user, True)
+                assert ticket is not None
+                self._grant(user, ticket)
+                self._exclusive_active = ticket
+                return
+
+        while len(self._active) < self.capacity:
             user = self._pick()
             if user is None:
                 return
-            self._sticky_used = self._sticky_used + 1 if user == self._last_user else 0
-            self._affinity_used = (self._affinity_used + 1
-                                   if self._pick_was_affinity else 0)
-            self._vtime = self._passes.get(user, self._vtime)
-            self._passes[user] = self._vtime + _STRIDE_BASE / self.weight(user)
-            q = self._queues[user]
-            while q:
-                ticket = q.popleft()
-                if not ticket.abandoned:
-                    self._busy_user = user
-                    self._last_user = user
-                    ticket.event.set()
-                    return
-            # queue held only abandoned tickets; loop and pick again
+            ticket = self._head_ticket(user)
+            assert ticket is not None
+            self._grant(user, ticket)
 
-    async def acquire(self, user: str, convo_key: str | None = None):
+    async def _acquire(self, user: str, convo_key: str | None,
+                       exclusive: bool) -> _Ticket:
         q = self._queues.setdefault(user, deque())
-        if len(q) >= self.max_queued:
+        if sum(not t.abandoned for t in q) >= self.max_queued:
             raise QueueFull(user)
         if not q:
             # returning/new user starts at current virtual time, not zero,
             # so an idle user can't build up infinite priority
             self._passes[user] = max(self._passes.get(user, 0.0), self._vtime)
-        ticket = _Ticket(convo_key)
+        ticket = _Ticket(user, convo_key, exclusive)
         q.append(ticket)
+        if exclusive:
+            self._draining = True
         self._maybe_dispatch()
         try:
             await asyncio.wait_for(ticket.event.wait(), self.timeout)
         except asyncio.TimeoutError:
-            ticket.abandoned = True
+            if ticket in self._active:
+                self.release(ticket)
+            else:
+                ticket.abandoned = True
+                if exclusive and not self._has_pending_exclusive():
+                    self._draining = False
+                self._maybe_dispatch()
             raise QueueTimeout(user)
+        except asyncio.CancelledError:
+            if ticket in self._active:
+                self.release(ticket)
+            else:
+                ticket.abandoned = True
+                if exclusive and not self._has_pending_exclusive():
+                    self._draining = False
+                self._maybe_dispatch()
+            raise
+        return ticket
 
-    def release(self, user: str):
-        if self._busy_user == user:
-            self._busy_user = None
-            self._maybe_dispatch()
+    async def acquire(self, user: str, convo_key: str | None = None) -> _Ticket:
+        """Acquire capacity and return the exact opaque lease to release.
+
+        ``__swap__`` remains the reserved backend-swap user and acquires the
+        scheduler exclusively, preserving the existing backend integration.
+        """
+        return await self._acquire(user, convo_key, exclusive=user == "__swap__")
+
+    async def acquire_exclusive(self, user: str = "__swap__") -> _Ticket:
+        """Drain active work, then grant one exclusive backend lease."""
+        return await self._acquire(user, None, exclusive=True)
+
+    def release(self, lease: _Ticket | str):
+        """Release an acquired lease.
+
+        Passing a user string is retained for capacity-1 callers.  It is
+        rejected when that user has multiple active leases because only the
+        request holding the exact lease can safely release its conversation.
+        """
+        if isinstance(lease, str):
+            matches = [t for t, user in self._active.items() if user == lease]
+            if not matches:
+                return
+            if len(matches) != 1:
+                raise ValueError("release requires the exact lease when a user has multiple active requests")
+            lease = matches[0]
+        if not isinstance(lease, _Ticket) or lease not in self._active:
+            raise ValueError("unknown or already released scheduler lease")
+
+        del self._active[lease]
+        if lease.convo_key is not None:
+            self._active_convos.remove(lease.convo_key)
+        if self._exclusive_active is lease:
+            self._exclusive_active = None
+            self._draining = self._has_pending_exclusive()
+        self._maybe_dispatch()
 
     def status(self) -> dict:
+        active_users = list(self._active.values())
         return {
-            "busy_user": self._busy_user,
-            "queued": {u: len(q) for u, q in self._queues.items() if q},
+            "busy_user": active_users[0] if len(active_users) == 1 else None,
+            "active": active_users,
+            "capacity": self.capacity,
+            "draining": self._draining,
+            "queued": {u: sum(not t.abandoned for t in q)
+                       for u, q in self._queues.items()
+                       if any(not t.abandoned for t in q)},
             "resident_slots": {s: k[:8] for s, k in self._slot_convo.items()},
         }
