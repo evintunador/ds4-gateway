@@ -216,6 +216,30 @@ surprise-reload the model.
     slots become decode lanes, gateway scheduler keeps slot affinity.
     (4) Then the prefill de-prioritization TODO below (own Metal command
     queue) rides on the same lane machinery.
+  - **Phase 2 Metal status (2026-07-18):** experimental work on branch
+    `continuous-batching` now has per-lane fixture-prefill checkpoints and
+    exact B=2..8 Metal weight-sharing projections, including fused shared
+    gate/up/SwiGLU. Short and true-4k referees are bitwise-green for both
+    full logits and serialized session state. The server can resume a
+    six-lane decode batch, while the gateway has capacity leases,
+    same-conversation exclusion, and exclusive drain semantics. Balanced
+    ABAB/BABA measurements show 1.26x engine throughput at B=8 and improve
+    the six-request gateway mean from 7.933s to 6.780s (~1.17x). The quality
+    gate went red 2026-07-18 (README expected q1-q3 pass/q4 fail; got 2/4
+    plus token drift, reproduced on clean `316b8e5`) and was RESOLVED GREEN
+    2026-07-19 as a double harness artifact, not a model regression: argmax
+    (`--temp 0`) loops forever on q1 (correct 81.6yr->B derived repeatedly,
+    never committed, even at 8192 tokens), and the old token-count table was
+    recorded upstream in May on other hardware ~68 engine commits before the
+    fork base (GGUF artifact ruled out: HF file unchanged since May 11).
+    The gate now runs seeded sampling (`--temp 1.0 --seed 1 --tokens 8192`),
+    scores 4/4 including the historically-missed q4, and is verified
+    deterministic (3 runs, byte-identical traces); baseline is machine/build
+    pinned in the fork README. The 32k
+    regime remains deferred and is not a Metal-development blocker.
+    Prefill interleaving, lane-local failure recovery, and SSE streaming are
+    also deferred. None of this is merged or deployed; production remains
+    configured with capacity 1.
 - Known issues (2026-07-17, found during long-context benchmarking):
   - ~~512k prompts get an unexplained 400~~ NOT REPRODUCED (2026-07-17):
     the planned 512k leg of that benchmark was never actually run (owner
