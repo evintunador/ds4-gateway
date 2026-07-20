@@ -51,6 +51,11 @@ sticky_extra_turns = 2      # consecutive turns a user may take while others wai
 affinity_extra_turns = 2    # consecutive turns a resident-slot conversation may jump the pass order (0 disables)
 max_queued_per_user = 4
 queue_timeout_s = 600
+# Concurrent decode lanes (continuous batching). Matches the server's
+# --sessions slot pool; the scheduler still serializes same-conversation
+# requests and drains everything for __swap__. Set 1 to restore the
+# serial pre-batching behavior (safe rollback lever).
+capacity = 6
 
 [scheduler.weights]
 "evintunador@github" = 4

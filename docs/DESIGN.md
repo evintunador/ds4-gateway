@@ -234,12 +234,28 @@ surprise-reload the model.
     fork base (GGUF artifact ruled out: HF file unchanged since May 11).
     The gate now runs seeded sampling (`--temp 1.0 --seed 1 --tokens 8192`),
     scores 4/4 including the historically-missed q4, and is verified
-    deterministic (3 runs, byte-identical traces); baseline is machine/build
-    pinned in the fork README. The 32k
-    regime remains deferred and is not a Metal-development blocker.
-    Prefill interleaving, lane-local failure recovery, and SSE streaming are
-    also deferred. None of this is merged or deployed; production remains
-    configured with capacity 1.
+    deterministic; baseline is machine/build pinned in the fork README.
+  - **Phase 2 SHIPPED (2026-07-19 late):** eval RNG moved to per-case
+    streams (fork `59b2771`), making subsets/resumes/batched runs byte-exact
+    vs B=1. All five downstream-quality tiers exist and are green (fork
+    `QA_BEFORE_RELEASES.md`): bitwise referees; q1-q4 seeded gate 4/4
+    (q1 B/1724, q2 C/439, q3 70/840, q4 C/6946); 92-question B=1 baseline
+    67/92 in 4h14m (fork `tests/eval-ci/`, traces machine-local); batched
+    `ds4-eval --batch 8` byte-identical per case across all 92 (fork
+    `909cf93`), wall 3h17m = **1.29x real-workload aggregate**; McNemar
+    protocol documented for future numerics changes. DEPLOYED: ds4_custom
+    fast-forwarded to `edd59a6`, ds4-server swapped in via two-phase swap,
+    gateway deployed with `scheduler.capacity = 6` (rollback lever:
+    capacity = 1 restores serial behavior). Boot remains promote-gated.
+    TODO (post-Phase-2, rough priority order): MoE cross-lane expert
+    grouping (the throughput headroom: MoE is 1.11x even on CPU while
+    dense kernels hit 2-4x); prefill interleaving / de-prioritization
+    (huge cold prefills still stall decode lanes); SSE streaming through
+    batched lanes; lane-local failure recovery; 32k parity regime
+    (fixtures prefilled under tests/batch-fixtures/lanes-32k/); eval
+    noise floor via `SEEDS="2 3" tests/run_full92_ci.sh` on an idle
+    night; batched eval traces are completion-ordered and not
+    prefix-resumable (acceptable: 3h17m run).
 - Known issues (2026-07-17, found during long-context benchmarking):
   - ~~512k prompts get an unexplained 400~~ NOT REPRODUCED (2026-07-17):
     the planned 512k leg of that benchmark was never actually run (owner
