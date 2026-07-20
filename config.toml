@@ -23,15 +23,20 @@ host = "127.0.0.1"
 port = 8001          # red = 8001, yellow = 8002
 alt_port = 8002
 args = [
-    # DSv4's trained max context. Per-session KV allocation scales with ctx
-    # (~1.93GB/100k, dirty on touch); worst case 4 full slots ~80GB would trip
-    # the 60GB watchdog by design.
-    "--metal", "--ctx", "1048576",
+    # Context cap. Per-session KV is allocated for the FULL ctx and dirtied
+    # up-front on slot touch (kv_cache_init/xmalloc_zeroed; eager dirty is
+    # deliberate — lazy calloc panicked the Darwin VM, see ds4.c:722). So dirty
+    # footprint scales linearly with ctx and is independent of actual convo
+    # length: ~15GB/slot measured at 1M ctx. Held at 512k so 4 touched slots
+    # (~30-40GB) clear the 60GB watchdog. Raise back to 1048576 only after the
+    # comp-KV lazy-grow engine fix lands — see docs/DESIGN.md Phase 2 TODO (1).
+    "--metal", "--ctx", "524288",
     # live KV session slots: interleaved conversations keep their KV resident
-    # instead of round-tripping through the disk cache
-    # ~5GB dirty per ACTIVE slot (scratch + touched KV at 100k-scale convos);
-    # 6 slots ~= 30-40GB realistic worst case against the 60GB watchdog
-    "--sessions", "6",
+    # instead of round-tripping through the disk cache. MUST equal scheduler
+    # capacity: footprint is bounded by DISTINCT slots ever touched (each keeps
+    # its full-ctx dirty pages), not by concurrency, so extra warm slots cost a
+    # full ~7.5GB dirty each at 512k. 4 slots ~= 30-40GB against the watchdog.
+    "--sessions", "4",
     # disk KV checkpoints: evicted conversation prefixes restore from SSD
     # instead of re-prefilling. NOTE: conversation-derived state on disk —
     # purge by deleting the kv-* dirs (see docs/OPERATIONS.md).
@@ -51,13 +56,14 @@ sticky_extra_turns = 2      # consecutive turns a user may take while others wai
 affinity_extra_turns = 2    # consecutive turns a resident-slot conversation may jump the pass order (0 disables)
 max_queued_per_user = 4
 queue_timeout_s = 600
-# Concurrent decode lanes (continuous batching). ROLLED BACK to 1 on
-# 2026-07-19: the batch-build ds4-server dirties ~15GB per touched slot
-# at --ctx 1048576 (watchdog tripped at 74.7GB > 60GB after ~5 slots
-# were touched; Phase-2 memory was only ever measured at 4k-32k ctx).
-# Do not raise above 1 until the per-slot dirty footprint at 1M ctx is
-# fixed and measured — see docs/DESIGN.md Phase 2 TODO.
-capacity = 1
+# Concurrent decode lanes (continuous batching). Re-enabled 2026-07-20 at 4
+# (down from the 6 that tripped the watchdog on 2026-07-19) alongside
+# --ctx 524288 and --sessions 4: per-slot dirty footprint scales with ctx, so
+# 512k halves it to ~7.5GB/slot and 4 touched slots (~30-40GB) clear the 60GB
+# watchdog with margin. MUST match --sessions above. Set 1 to restore serial
+# behavior (rollback lever). Path back to 6 lanes / 1M ctx is the comp-KV
+# lazy-grow engine fix — see docs/DESIGN.md Phase 2 TODO (1).
+capacity = 4
 
 [scheduler.weights]
 "evintunador@github" = 4
@@ -72,5 +78,11 @@ enabled = true   # content-free usage log (tokens/timings only) in state_dir/usa
 interval_s = 30
 gateway_rss_mb = 2048        # gateway over this -> exit (launchd restarts, throttled)
 # model DIRTY footprint (KV/buffers/leaks; mmap'd weights are clean pages and
-# don't count) -> stop + disable, ds4ctl on to recover. Healthy: ~6GB.
-model_footprint_mb = 60000
+# don't count) -> stop + disable, ds4ctl on to recover.
+# Budget: 128GB unified - 81GB resident model - ~20GB OS/apps ~= 27GB real dirty
+# headroom, so the old 60GB ceiling was unreachable without evicting model pages
+# and thrashing. With the comp-KV lazy-grow build at 512k/4, worst-case dirty is
+# ~13-15GB, so 24GB is a backstop that keeps the model fully resident. NOTE:
+# assumes the lazy-grow batch ds4-server; the pre-fix serial build could dirty
+# more under multi-slot load, so do not deploy this ceiling with the old binary.
+model_footprint_mb = 24000
