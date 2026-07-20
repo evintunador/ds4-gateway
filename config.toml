@@ -23,19 +23,22 @@ host = "127.0.0.1"
 port = 8001          # red = 8001, yellow = 8002
 alt_port = 8002
 args = [
-    # Context cap. Per-session KV is allocated for the FULL ctx and dirtied
-    # up-front on slot touch (kv_cache_init/xmalloc_zeroed; eager dirty is
-    # deliberate — lazy calloc panicked the Darwin VM, see ds4.c:722). So dirty
-    # footprint scales linearly with ctx and is independent of actual convo
-    # length: ~15GB/slot measured at 1M ctx. Held at 512k so 4 touched slots
-    # (~30-40GB) clear the 60GB watchdog. Raise back to 1048576 only after the
-    # comp-KV lazy-grow engine fix lands — see docs/DESIGN.md Phase 2 TODO (1).
+    # Context cap. Per-session COMPRESSED KV now grows lazily with actual
+    # conversation length (comp-KV lazy-grow engine: fork a06f232 CPU + b1c8fc1
+    # GPU/Metal), instead of being provisioned + dirtied for the full ctx at slot
+    # touch. So a short/idle slot no longer pays the full-ctx comp footprint;
+    # dirty rises only as a conversation actually lengthens, up to the ctx cap.
+    # Measured 2026-07-20 at 512k/4: 4 slots touched by SMALL requests = 17GB
+    # dirty (the same small-request pattern hit ~74GB at 1M/6 pre-fix). Held at
+    # 512k (not 1M) for headroom: a fully-extended slot still reaches its full-ctx
+    # comp size, so ctx bounds the per-slot worst case. See docs/DESIGN.md Phase 2.
     "--metal", "--ctx", "524288",
     # live KV session slots: interleaved conversations keep their KV resident
     # instead of round-tripping through the disk cache. MUST equal scheduler
-    # capacity: footprint is bounded by DISTINCT slots ever touched (each keeps
-    # its full-ctx dirty pages), not by concurrency, so extra warm slots cost a
-    # full ~7.5GB dirty each at 512k. 4 slots ~= 30-40GB against the watchdog.
+    # capacity. Footprint is bounded by DISTINCT slots ever touched, not by
+    # concurrency. With lazy-grow each touched slot costs a fixed graph-scratch
+    # floor (~4GB/slot, measured at 512k) plus comp KV that grows with THAT
+    # slot's actual conversation depth — a warm-but-short slot stays cheap.
     "--sessions", "4",
     # disk KV checkpoints: evicted conversation prefixes restore from SSD
     # instead of re-prefilling. NOTE: conversation-derived state on disk —
@@ -56,13 +59,12 @@ sticky_extra_turns = 2      # consecutive turns a user may take while others wai
 affinity_extra_turns = 2    # consecutive turns a resident-slot conversation may jump the pass order (0 disables)
 max_queued_per_user = 4
 queue_timeout_s = 600
-# Concurrent decode lanes (continuous batching). Re-enabled 2026-07-20 at 4
-# (down from the 6 that tripped the watchdog on 2026-07-19) alongside
-# --ctx 524288 and --sessions 4: per-slot dirty footprint scales with ctx, so
-# 512k halves it to ~7.5GB/slot and 4 touched slots (~30-40GB) clear the 60GB
-# watchdog with margin. MUST match --sessions above. Set 1 to restore serial
-# behavior (rollback lever). Path back to 6 lanes / 1M ctx is the comp-KV
-# lazy-grow engine fix — see docs/DESIGN.md Phase 2 TODO (1).
+# Concurrent decode lanes (continuous batching). 4 slots at --ctx 524288 on the
+# comp-KV lazy-grow engine (a06f232 + b1c8fc1): per-slot comp footprint tracks
+# actual conversation length instead of being eagerly provisioned for full ctx,
+# which is what tripped the 2026-07-19 watchdog canary at 6 lanes / 1M. Measured
+# 2026-07-20: 17GB dirty for 4 slots touched by small requests. MUST match
+# --sessions above. Set 1 to restore serial behavior (rollback lever).
 capacity = 4
 
 [scheduler.weights]
@@ -81,8 +83,9 @@ gateway_rss_mb = 2048        # gateway over this -> exit (launchd restarts, thro
 # don't count) -> stop + disable, ds4ctl on to recover.
 # Budget: 128GB unified - 81GB resident model - ~20GB OS/apps ~= 27GB real dirty
 # headroom, so the old 60GB ceiling was unreachable without evicting model pages
-# and thrashing. With the comp-KV lazy-grow build at 512k/4, worst-case dirty is
-# ~13-15GB, so 24GB is a backstop that keeps the model fully resident. NOTE:
-# assumes the lazy-grow batch ds4-server; the pre-fix serial build could dirty
-# more under multi-slot load, so do not deploy this ceiling with the old binary.
+# and thrashing. Lazy-grow build at 512k/4 measured 2026-07-20: 17GB dirty with
+# 4 slots touched by small requests (a ~4GB/slot fixed graph-scratch floor);
+# comp KV grows on top as conversations deepen, so 24GB leaves ~7GB for depth
+# before this backstop stops + disables the model. NOTE: this ceiling assumes
+# the lazy-grow ds4-server (now live); the pre-fix build dirtied far more/slot.
 model_footprint_mb = 24000
