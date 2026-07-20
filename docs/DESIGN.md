@@ -243,19 +243,33 @@ surprise-reload the model.
     67/92 in 4h14m (fork `tests/eval-ci/`, traces machine-local); batched
     `ds4-eval --batch 8` byte-identical per case across all 92 (fork
     `909cf93`), wall 3h17m = **1.29x real-workload aggregate**; McNemar
-    protocol documented for future numerics changes. DEPLOYED: ds4_custom
-    fast-forwarded to `edd59a6`, ds4-server swapped in via two-phase swap,
-    gateway deployed with `scheduler.capacity = 6` (rollback lever:
-    capacity = 1 restores serial behavior). Boot remains promote-gated.
-    TODO (post-Phase-2, rough priority order): MoE cross-lane expert
-    grouping (the throughput headroom: MoE is 1.11x even on CPU while
-    dense kernels hit 2-4x); prefill interleaving / de-prioritization
-    (huge cold prefills still stall decode lanes); SSE streaming through
-    batched lanes; lane-local failure recovery; 32k parity regime
-    (fixtures prefilled under tests/batch-fixtures/lanes-32k/); eval
-    noise floor via `SEEDS="2 3" tests/run_full92_ci.sh` on an idle
-    night; batched eval traces are completion-ordered and not
-    prefix-resumable (acceptable: 3h17m run).
+    protocol documented for future numerics changes.
+  - **Phase 2 deploy attempt ROLLED BACK (2026-07-19 ~23:00):** ds4-server
+    was swapped to the batch build (`edd59a6`) and the gateway deployed
+    with `scheduler.capacity = 6`. The first live canary burst tripped the
+    memory watchdog: model footprint 74752MB > 60000MB after only ~5
+    session slots were touched by SMALL requests — the batch build dirties
+    ~15GB per touched slot at the production `--ctx 1048576` (the
+    pre-batch build dirtied ~5GB per ACTIVE slot at 100k-scale convos).
+    Every Phase-2 memory measurement was taken at 4k-32k ctx; nothing was
+    ever profiled at 1M ctx. Rolled back same night: server binary rebuilt
+    from `b8ab1ea` (multi-session), gateway redeployed at capacity 1
+    (release 20260719-225855-3bc31db), watchdog clean afterwards. Boot was
+    never promoted throughout.
+    TODO (post-Phase-2, priority order): (1) BLOCKER — diagnose and fix
+    the batch build's per-slot dirty footprint at 1M ctx (suspects:
+    per-lane KV binding pretouching pages, per-session batch scratch or
+    Metal lane buffers sized by ctx and zero-filled on session create);
+    re-measure with `footprint` at --ctx 1048576 x 6 slots before any
+    re-deploy, then re-canary with capacity 6; (2) MoE cross-lane expert
+    grouping (throughput headroom: MoE is 1.11x even on CPU while dense
+    kernels hit 2-4x); (3) prefill interleaving / de-prioritization;
+    (4) SSE streaming through batched lanes; (5) lane-local failure
+    recovery; (6) 32k parity regime (fixtures prefilled under
+    tests/batch-fixtures/lanes-32k/); (7) eval noise floor via
+    `SEEDS="2 3" tests/run_full92_ci.sh` on an idle night. Note: batched
+    eval traces are completion-ordered and not prefix-resumable
+    (acceptable at 3h17m).
 - Known issues (2026-07-17, found during long-context benchmarking):
   - ~~512k prompts get an unexplained 400~~ NOT REPRODUCED (2026-07-17):
     the planned 512k leg of that benchmark was never actually run (owner
