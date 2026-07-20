@@ -51,11 +51,13 @@ sticky_extra_turns = 2      # consecutive turns a user may take while others wai
 affinity_extra_turns = 2    # consecutive turns a resident-slot conversation may jump the pass order (0 disables)
 max_queued_per_user = 4
 queue_timeout_s = 600
-# Concurrent decode lanes (continuous batching). Matches the server's
-# --sessions slot pool; the scheduler still serializes same-conversation
-# requests and drains everything for __swap__. Set 1 to restore the
-# serial pre-batching behavior (safe rollback lever).
-capacity = 6
+# Concurrent decode lanes (continuous batching). ROLLED BACK to 1 on
+# 2026-07-19: the batch-build ds4-server dirties ~15GB per touched slot
+# at --ctx 1048576 (watchdog tripped at 74.7GB > 60GB after ~5 slots
+# were touched; Phase-2 memory was only ever measured at 4k-32k ctx).
+# Do not raise above 1 until the per-slot dirty footprint at 1M ctx is
+# fixed and measured — see docs/DESIGN.md Phase 2 TODO.
+capacity = 1
 
 [scheduler.weights]
 "evintunador@github" = 4
