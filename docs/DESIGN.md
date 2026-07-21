@@ -283,7 +283,18 @@ surprise-reload the model.
     (5) lane-local failure recovery (a batched-step failure currently errors the
     whole batch, ds4_server.c ~11595); (6) 32k parity regime (fixtures prefilled
     under tests/batch-fixtures/lanes-32k/); (7) eval noise floor via
-    `SEEDS="2 3" tests/run_full92_ci.sh` on an idle night. Note: batched
+    `SEEDS="2 3" tests/run_full92_ci.sh` on an idle night; (8) dynamic
+    batch-vs-context policy (owner-elucidated 2026-07-20, first statement of
+    this feature): instead of a static --ctx/--sessions point, dynamically
+    adjust the admitted batch size based on live conversation lengths — more
+    concurrent lanes while conversations are small, automatically shrinking
+    admission as conversations deepen to conserve RAM. The policy must be
+    watchdog-aware: it budgets against the configured model_footprint_mb
+    allowance (an owner knob that may move up or down over time), not a
+    hard-coded number. Supersedes "reopen 1M/6" in (1) as the end-state:
+    1M/6 was an ungrounded initial guess, and the owner expects to tune the
+    static point (e.g. 256k/8, 128k/16) from observed usage until this
+    lands. Goal ordering: no watchdog outage > capacity. Note: batched
     eval traces are completion-ordered and not prefix-resumable
     (acceptable at 3h17m).
 - Known issues (2026-07-17, found during long-context benchmarking):
