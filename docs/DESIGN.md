@@ -256,17 +256,33 @@ surprise-reload the model.
     from `b8ab1ea` (multi-session), gateway redeployed at capacity 1
     (release 20260719-225855-3bc31db), watchdog clean afterwards. Boot was
     never promoted throughout.
-    TODO (post-Phase-2, priority order): (1) BLOCKER — diagnose and fix
-    the batch build's per-slot dirty footprint at 1M ctx (suspects:
-    per-lane KV binding pretouching pages, per-session batch scratch or
-    Metal lane buffers sized by ctx and zero-filled on session create);
-    re-measure with `footprint` at --ctx 1048576 x 6 slots before any
-    re-deploy, then re-canary with capacity 6; (2) MoE cross-lane expert
-    grouping (throughput headroom: MoE is 1.11x even on CPU while dense
-    kernels hit 2-4x); (3) prefill interleaving / de-prioritization;
-    (4) SSE streaming through batched lanes; (5) lane-local failure
-    recovery; (6) 32k parity regime (fixtures prefilled under
-    tests/batch-fixtures/lanes-32k/); (7) eval noise floor via
+    BLOCKER RESOLVED + REDEPLOYED 2026-07-20: root cause was the compressed
+    KV cache, provisioned for FULL ctx (comp_cap = ctx/ratio rows) and dirtied
+    at session-create regardless of convo length — CPU F32 ~8.5GB/slot @1M +
+    GPU F16/F32 Metal tensors ~6.5GB/slot @1M. Fixed with comp-KV lazy-grow
+    (fork a06f232 CPU + b1c8fc1 GPU/Metal): seed DS4_KV_COMP_INITIAL_ROWS=4096,
+    grow geometrically capped at comp_cap; the GPU grow (no Metal realloc) is
+    alloc-new + copy-live-prefix + free-old at a GPU-synchronized boundary, so
+    every comp writer pre-grows before its store batch. VALIDATED on-model:
+    Metal session-batch referees bitwise-OK, q1-q4 gate 4/4 bitwise-exact, and
+    grow-PARITY bitwise-identical (37k-token prompt crossing the grow twice, old
+    full-ctx build vs lazy-grow build, identical --dump-logits). Deployed at
+    512k/4 (gateway 538584d); `footprint` measured 17GB dirty with 4 slots
+    touched by small requests (was ~74GB pre-fix), under the 24GB watchdog.
+    TODO (post-Phase-2, priority order): (1) NEW — the 17GB @512k/4 is a
+    ~4GB/slot FIXED graph-scratch floor (per-session Metal batch/scratch buffers
+    sized by ctx*prefill_cap: indexer_scores, comp_mask, batch_* work tensors),
+    NOT comp KV (which is now lazy) — comp KV grows on top with depth, leaving
+    only ~7GB headroom, not enough for 4 simultaneously-maxed 512k slots. Reduce
+    the fixed floor (share one workspace across lanes instead of per-graph, or
+    size by actual live rows not full ctx) to reclaim headroom and reopen the
+    path back to 1M ctx / 6 lanes; (2) MoE cross-lane expert grouping (throughput
+    headroom: MoE is 1.11x even on CPU while dense kernels hit 2-4x); (3) prefill
+    interleaving / de-prioritization (a huge cold prefill still monopolizes the
+    worker and blocks other lanes); (4) SSE streaming through batched lanes;
+    (5) lane-local failure recovery (a batched-step failure currently errors the
+    whole batch, ds4_server.c ~11595); (6) 32k parity regime (fixtures prefilled
+    under tests/batch-fixtures/lanes-32k/); (7) eval noise floor via
     `SEEDS="2 3" tests/run_full92_ci.sh` on an idle night. Note: batched
     eval traces are completion-ordered and not prefix-resumable
     (acceptable at 3h17m).
