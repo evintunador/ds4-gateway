@@ -324,9 +324,16 @@ surprise-reload the model.
     and is untouched). Queued-not-shed at the boundary; shrink never
     preempts active lanes. Deploy ordering: swap the model to a /v1/slots
     build before (or right after) deploying the admission-enabled gateway,
-    else it serves 1-lane. Battery-tier budget = deferred follow-up
-    (owner decision 2026-07-21, with ceiling-stays-4 and cautious
-    fallback). Note: batched eval traces are completion-ordered and not
+    else it serves 1-lane. DEPLOYED LIVE 2026-07-21 (engine 69d2b96 via
+    swap-model, gateway release 20260721-154903-e6c5370): admission 4/4,
+    telemetry ok, canary tracked footprint 40->4479MB. Battery-tier
+    budget: owner deprioritized 2026-07-21 ("not worried about this
+    one") — not planned; manual retuning of model_footprint_mb (read
+    live by the policy) covers the on-battery case if it ever matters.
+    Owner's stated post-deploy intent: let admission bake under real
+    traffic before considering a wider operating point (the ceiling
+    decision in (1)); boot promote remains a pending explicit owner
+    decision. Note: batched eval traces are completion-ordered and not
     prefix-resumable (acceptable at 3h17m).
 - Known issues (2026-07-17, found during long-context benchmarking):
   - ~~512k prompts get an unexplained 400~~ NOT REPRODUCED (2026-07-17):
