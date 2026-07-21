@@ -23,22 +23,23 @@ host = "127.0.0.1"
 port = 8001          # red = 8001, yellow = 8002
 alt_port = 8002
 args = [
-    # Context cap. Per-session COMPRESSED KV now grows lazily with actual
-    # conversation length (comp-KV lazy-grow engine: fork a06f232 CPU + b1c8fc1
-    # GPU/Metal), instead of being provisioned + dirtied for the full ctx at slot
-    # touch. So a short/idle slot no longer pays the full-ctx comp footprint;
-    # dirty rises only as a conversation actually lengthens, up to the ctx cap.
-    # Measured 2026-07-20 at 512k/4: 4 slots touched by SMALL requests = 17GB
-    # dirty (the same small-request pattern hit ~74GB at 1M/6 pre-fix). Held at
-    # 512k (not 1M) for headroom: a fully-extended slot still reaches its full-ctx
-    # comp size, so ctx bounds the per-slot worst case. See docs/DESIGN.md Phase 2.
+    # Context cap. Per-session COMPRESSED KV grows lazily with actual
+    # conversation length (comp-KV lazy-grow: fork a06f232 CPU + b1c8fc1
+    # GPU/Metal), and the prefill graph scratch (batch_* work tensors + bulk
+    # indexer scores) is process-SHARED, not per-slot (fork 1345d90). Measured
+    # 2026-07-21 at 512k/4: 4 slots touched by SMALL requests = 6156MB dirty
+    # (was 17GB before 1345d90; ~74GB at 1M/6 before the lazy-grow fixes).
+    # ctx still bounds the per-slot WORST case via comp-KV depth (~7.5GB per
+    # fully-extended 512k slot, CPU+GPU), so ctx x sessions x depth is what
+    # the watchdog budget below must absorb. See docs/DESIGN.md Phase 2.
     "--metal", "--ctx", "524288",
     # live KV session slots: interleaved conversations keep their KV resident
     # instead of round-tripping through the disk cache. MUST equal scheduler
     # capacity. Footprint is bounded by DISTINCT slots ever touched, not by
-    # concurrency. With lazy-grow each touched slot costs a fixed graph-scratch
-    # floor (~4GB/slot, measured at 512k) plus comp KV that grows with THAT
-    # slot's actual conversation depth — a warm-but-short slot stays cheap.
+    # concurrency. Per-slot fixed cost (raw cache + comp seeds + state) is
+    # ~508MB measured at 512k — the shared prefill pool (~4.2GB once per
+    # process) is sized by prefill_cap and does NOT scale with ctx or slots;
+    # comp KV grows only with THAT slot's actual conversation depth.
     "--sessions", "4",
     # disk KV checkpoints: evicted conversation prefixes restore from SSD
     # instead of re-prefilling. NOTE: conversation-derived state on disk —
@@ -60,10 +61,11 @@ affinity_extra_turns = 2    # consecutive turns a resident-slot conversation may
 max_queued_per_user = 4
 queue_timeout_s = 600
 # Concurrent decode lanes (continuous batching). 4 slots at --ctx 524288 on the
-# comp-KV lazy-grow engine (a06f232 + b1c8fc1): per-slot comp footprint tracks
-# actual conversation length instead of being eagerly provisioned for full ctx,
-# which is what tripped the 2026-07-19 watchdog canary at 6 lanes / 1M. Measured
-# 2026-07-20: 17GB dirty for 4 slots touched by small requests. MUST match
+# lazy-grow + shared-prefill-pool engine (a06f232 + b1c8fc1 + 1345d90): comp
+# footprint tracks conversation length, and the big prefill scratch is shared
+# across slots (eager full-ctx provisioning is what tripped the 2026-07-19
+# watchdog canary at 6 lanes / 1M). Measured 2026-07-21: 6156MB dirty for 4
+# slots touched by small requests (~508MB marginal per slot). MUST match
 # --sessions above. Set 1 to restore serial behavior (rollback lever).
 capacity = 4
 
@@ -82,10 +84,12 @@ gateway_rss_mb = 2048        # gateway over this -> exit (launchd restarts, thro
 # model DIRTY footprint (KV/buffers/leaks; mmap'd weights are clean pages and
 # don't count) -> stop + disable, ds4ctl on to recover.
 # Budget: 128GB unified - 81GB resident model - ~20GB OS/apps ~= 27GB real dirty
-# headroom, so the old 60GB ceiling was unreachable without evicting model pages
-# and thrashing. Lazy-grow build at 512k/4 measured 2026-07-20: 17GB dirty with
-# 4 slots touched by small requests (a ~4GB/slot fixed graph-scratch floor);
-# comp KV grows on top as conversations deepen, so 24GB leaves ~7GB for depth
-# before this backstop stops + disables the model. NOTE: this ceiling assumes
-# the lazy-grow ds4-server (now live); the pre-fix build dirtied far more/slot.
+# headroom (owner knob: 24GB keeps ~23GB free for other use, similar to the
+# previous laptop's total). Shared-prefill-pool build at 512k/4 measured
+# 2026-07-21: 6156MB dirty with all 4 slots touched by small requests (shared
+# pool ~4.2GB once + ~508MB/slot); comp KV grows on top as conversations
+# deepen (~7.5GB per fully-extended 512k slot, CPU+GPU), so 24GB absorbs
+# roughly two maxed-out 512k conversations plus change before this backstop
+# stops + disables the model. NOTE: this ceiling assumes the lazy-grow +
+# shared-pool ds4-server (fork 1345d90, live); older builds dirtied far more.
 model_footprint_mb = 24000

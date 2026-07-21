@@ -269,14 +269,25 @@ surprise-reload the model.
     full-ctx build vs lazy-grow build, identical --dump-logits). Deployed at
     512k/4 (gateway 538584d); `footprint` measured 17GB dirty with 4 slots
     touched by small requests (was ~74GB pre-fix), under the 24GB watchdog.
-    TODO (post-Phase-2, priority order): (1) NEW — the 17GB @512k/4 is a
-    ~4GB/slot FIXED graph-scratch floor (per-session Metal batch/scratch buffers
-    sized by ctx*prefill_cap: indexer_scores, comp_mask, batch_* work tensors),
-    NOT comp KV (which is now lazy) — comp KV grows on top with depth, leaving
-    only ~7GB headroom, not enough for 4 simultaneously-maxed 512k slots. Reduce
-    the fixed floor (share one workspace across lanes instead of per-graph, or
-    size by actual live rows not full ctx) to reclaim headroom and reopen the
-    path back to 1M ctx / 6 lanes; (2) MoE cross-lane expert grouping (throughput
+    TODO (post-Phase-2, priority order): (1) RESOLVED 2026-07-21 (fork
+    1345d90, live same night): fixed floor at 512k/4 cut 17408MB -> 6156MB
+    (boot 40MB; first slot touch 4634MB; each further slot +~508MB). The
+    prefill scratch (the ~39 batch_* work tensors, ~4.15GB/graph at
+    prefill_cap 4096, PLUS the comp_cap x prefill_cap bulk indexer scores)
+    is now process-SHARED under the serial-prefill contract instead of
+    per-session-graph. DIAGNOSIS CORRECTION: the old note blamed
+    "indexer_scores/comp_mask dirty at alloc" — wrong mechanism. Metal makes
+    buffers resident when a command batch BINDS them (at allocation size,
+    regardless of writes); small requests never bind the bulk scores
+    (indexer top-k is dead below ~2048 ctx tokens), so the floor was the
+    batch_* family all along. Corollary: the pool is sized by prefill_cap,
+    NOT ctx — the per-slot fixed cost no longer scales with context length,
+    so ctx/sessions tuning (incl. TODO (8)'s dynamic policy) budgets only
+    raw cache + comp seeds (~0.5GB/slot) + comp-KV depth. Validated: both
+    Metal referees bitwise-OK, q1-q4 gate 4/4 bitwise-exact, 30,474-token
+    grow-parity dump sha-identical to the pre-change build, throughput A/B
+    non-regressed (benchmarks/batch-throughput-ab-20260721-004737.json);
+    (2) MoE cross-lane expert grouping (throughput
     headroom: MoE is 1.11x even on CPU while dense kernels hit 2-4x); (3) prefill
     interleaving / de-prioritization (a huge cold prefill still monopolizes the
     worker and blocks other lanes); (4) SSE streaming through batched lanes;
