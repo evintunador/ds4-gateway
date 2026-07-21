@@ -333,8 +333,26 @@ surprise-reload the model.
     Owner's stated post-deploy intent: let admission bake under real
     traffic before considering a wider operating point (the ceiling
     decision in (1)); boot promote remains a pending explicit owner
-    decision. Note: batched eval traces are completion-ordered and not
-    prefix-resumable (acceptable at 3h17m).
+    decision. REVIEW FOLLOW-UPS (2026-07-21 code review, none blocking):
+    (a) deep-restore reserve gap — per-lane reserves model gradual growth
+    (next comp grow step for created slots, seed cost for untouched ones),
+    but a disk-KV restore of a deep conversation into a fresh slot dirties
+    that conversation's FULL compressed KV essentially at once (restore is
+    the fast path), several GB against a ~1GB assumed reserve inside one
+    5s poll window, and admitted lanes cannot be clawed back. The 15%
+    budget margin (~3.6GB at the 24GB watchdog) absorbs one such restore,
+    not several concurrent ones — which is exactly the multi-user
+    deep-resume future this policy exists for. Fix direction: the gateway
+    sees the request before dispatch and can estimate restore size from
+    conversation token count (or the engine could report disk-cache entry
+    sizes) and gate that specific admission; (b) the gateway's catch-all
+    proxy route forwards GET /v1/slots to any tailnet user — no content,
+    but per-slot pos/last_used reveals other users' conversation depth and
+    recency; consider blocking at the proxy; (c) cosmetic: admission's
+    model-not-running branch doesn't reset _telemetry_ok, so ds4ctl status
+    can briefly say "telemetry ok" while the model is down. Note: batched
+    eval traces are completion-ordered and not prefix-resumable
+    (acceptable at 3h17m).
 - Known issues (2026-07-17, found during long-context benchmarking):
   - ~~512k prompts get an unexplained 400~~ NOT REPRODUCED (2026-07-17):
     the planned 512k leg of that benchmark was never actually run (owner
