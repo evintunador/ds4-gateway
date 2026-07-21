@@ -66,11 +66,42 @@ queue_timeout_s = 600
 # across slots (eager full-ctx provisioning is what tripped the 2026-07-19
 # watchdog canary at 6 lanes / 1M). Measured 2026-07-21: 6156MB dirty for 4
 # slots touched by small requests (~508MB marginal per slot). MUST match
-# --sessions above. Set 1 to restore serial behavior (rollback lever).
+# --sessions above. This is now a CEILING, not a fixed value: with
+# [admission] enabled, the actual admitted lane count is the dynamic
+# policy's output, clamped to at most this many. Set 1 to restore serial
+# behavior outright (also still the rollback lever with admission disabled).
 capacity = 4
 
 [scheduler.weights]
 "evintunador@github" = 4
+
+[admission]
+# Dynamic lane admission: instead of always filling [scheduler] capacity,
+# poll the engine's GET /v1/slots telemetry and vary admitted lanes between
+# 1 and capacity based on how much of the watchdog's memory budget is
+# already spent. Requires an engine build with /v1/slots (ds4_custom fork,
+# in progress alongside this); older builds 404 that path, and the gateway
+# falls back to 1 lane deterministically rather than guessing. Goal
+# ordering: never trip [watchdog] model_footprint_mb > serve capacity --
+# every estimate is worst case, and any doubt rounds down.
+# enabled = false restores the old static-capacity behavior exactly
+# (rollback lever, same spirit as capacity = 1 above).
+enabled = true
+poll_interval_s = 5
+# Budget is budget_fraction * [watchdog] model_footprint_mb (read live, not
+# copied -- that stays the one owner knob). Headroom = budget - current
+# footprint; per-slot reserves (worst-case next growth step) are subtracted
+# from headroom to find how many more lanes fit. Deepening conversations
+# grow comp_alloc_bytes, which shrinks the reserve headroom and therefore
+# allowed lanes over a session's lifetime -- this is the mechanism, not a bug.
+budget_fraction = 0.85
+# Reserve assumed for a slot the engine hasn't created yet (no comp_alloc_bytes
+# to measure growth from). Roughly the measured ~508MB/slot marginal cost at
+# 512k plus margin.
+slot_seed_mb = 600
+# Floor under every per-slot reserve, created or not -- protects against a
+# tiny geometric-growth step looking cheaper than it will actually be.
+lane_reserve_min_mb = 1024
 
 [deploy]
 root = "~/dev/ds4-gateway-deploy"   # releases/, live and current symlinks

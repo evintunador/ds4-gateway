@@ -41,6 +41,28 @@ bin/ds4ctl off --for 2h   # ...with auto-relaunch
 bin/ds4ctl on             # reload now (takes a bit; first requests page weights in)
 ```
 
+## Dynamic lane admission
+
+With `[admission] enabled = true`, `ds4ctl status` grows a line like:
+
+```
+admission  3/4 lanes  budget 20400MB  footprint 6417MB  telemetry ok
+```
+
+The gateway polls the engine's `GET /v1/slots` telemetry and varies the
+admitted concurrent lanes between 1 and `[scheduler] capacity` (now a
+ceiling), budgeting against `budget_fraction x [watchdog]
+model_footprint_mb`. Long conversations shrink admission automatically;
+extra requests queue exactly as at static capacity. Retune by editing the
+watchdog limit and redeploying — the policy re-reads it live.
+
+Degraded states: `telemetry FAILING(n)` (transient poll failures; drops to
+1 lane after 3 in a row) and `fallback: engine has no /v1/slots` (the
+running engine build predates the endpoint; 1 lane deterministically —
+swap the model to a fork build with `/v1/slots` before or right after
+deploying an admission-enabled gateway). Rollback levers: `enabled =
+false` restores static capacity; `capacity = 1` restores serial.
+
 ## Onboarding a friend
 
 1. Send a tailnet invite; they install Tailscale and join.

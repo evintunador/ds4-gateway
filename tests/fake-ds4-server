@@ -2,11 +2,20 @@
 """Stdlib stand-in for ds4-server: accepts the same CLI shape the gateway
 spawns, serves the endpoints the gateway health-checks and proxies, and
 reports its own argv so tests can tell resident from --ssd-streaming
-instances. FAKE_DS4_STARTUP_DELAY (seconds) simulates slow model loading."""
+instances. FAKE_DS4_STARTUP_DELAY (seconds) simulates slow model loading.
+FAKE_DS4_CHAT_DELAY (seconds, default 0.05) holds /v1/chat/completions open
+long enough for concurrency tests to observe overlap.
+
+Test-only surface (not part of the real engine's API): GET /v1/slots
+mirrors the telemetry contract the admission policy polls, backed by
+mutable module state; POST /fake/slots overwrites that state for a test to
+drive; GET /fake/stats reports a concurrent-request high-water-mark so a
+test can assert the gateway never let more than N chats run at once."""
 
 import json
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -19,6 +28,26 @@ def flag_value(name, default=None):
 
 PORT = int(flag_value("--port", 8000))
 HOST = flag_value("--host", "127.0.0.1")
+CHAT_DELAY = float(os.environ.get("FAKE_DS4_CHAT_DELAY", 0.05))
+
+_lock = threading.Lock()
+_in_flight = 0
+_max_concurrent = 0
+
+SLOTS = {
+    "object": "ds4.slots",
+    "sessions": 4,
+    "ctx": 524288,
+    "batching": True,
+    "lane_cap": 4,
+    "phys_footprint_bytes": 200_000_000,
+    "slots": [
+        {"id": i, "created": False, "reserved": False, "pos": 0,
+         "ctx_size": 524288, "comp_alloc_bytes": 0,
+         "comp_cap_bytes": 8_000_000_000, "last_used": 0}
+        for i in range(4)
+    ],
+}
 
 
 class H(BaseHTTPRequestHandler):
@@ -36,18 +65,45 @@ class H(BaseHTTPRequestHandler):
                         "data": [{"id": "deepseek-v4-flash", "object": "model"}],
                         "fake_args": ARGV, "port": PORT,
                         "streaming_mode": "--ssd-streaming" in ARGV})
+        elif self.path == "/v1/slots":
+            with _lock:
+                self._send(dict(SLOTS))
+        elif self.path == "/fake/stats":
+            with _lock:
+                self._send({"max_concurrent": _max_concurrent, "in_flight": _in_flight})
         else:
             self._send({"error": "not found"}, 404)
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        global _in_flight, _max_concurrent
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length else b""
         if self.path == "/v1/chat/completions":
-            time.sleep(0.05)
-            self._send({"choices": [{"message": {
-                "role": "assistant",
-                "content": f"fake reply from :{PORT}"}}],
-                "served_by_port": PORT,
-                "streaming_mode": "--ssd-streaming" in ARGV})
+            with _lock:
+                _in_flight += 1
+                _max_concurrent = max(_max_concurrent, _in_flight)
+            try:
+                time.sleep(CHAT_DELAY)
+                self._send({"choices": [{"message": {
+                    "role": "assistant",
+                    "content": f"fake reply from :{PORT}"}}],
+                    "served_by_port": PORT,
+                    "streaming_mode": "--ssd-streaming" in ARGV})
+            finally:
+                with _lock:
+                    _in_flight -= 1
+        elif self.path == "/fake/slots":
+            try:
+                overrides = json.loads(raw) if raw else {}
+            except ValueError:
+                overrides = {}
+            with _lock:
+                SLOTS.update(overrides)
+            self._send({"ok": True})
+        elif self.path == "/fake/stats/reset":
+            with _lock:
+                _max_concurrent = _in_flight
+            self._send({"ok": True})
         else:
             self._send({"error": "not found"}, 404)
 

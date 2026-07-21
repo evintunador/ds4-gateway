@@ -13,6 +13,10 @@ next user, a bounded affinity bonus prefers a request whose conversation is
 already resident, avoiding an evict-store + restore round-trip on the
 backend. Like stickiness, the bonus is bounded by consecutive uses so
 non-resident requests cannot starve.
+
+Capacity is normally the static `capacity` value, but admission.py can
+install `capacity_fn` to shrink (never grow past `capacity`) the effective
+lane count as backend memory telemetry demands; see `_capacity_now`.
 """
 
 import asyncio
@@ -47,7 +51,7 @@ class FairScheduler:
     def __init__(self, weights: dict[str, float] | None = None, default_weight: float = 1,
                  sticky_extra_turns: int = 2, max_queued_per_user: int = 4,
                  queue_timeout_s: float = 600, affinity_extra_turns: int = 2,
-                 capacity: int = 1):
+                 capacity: int = 1, capacity_fn=None):
         if capacity < 1:
             raise ValueError("capacity must be at least 1")
         self.weights = dict(weights or {})
@@ -57,6 +61,10 @@ class FairScheduler:
         self.max_queued = max_queued_per_user
         self.timeout = queue_timeout_s
         self.capacity = capacity
+        # optional callable returning the current dynamic lane count (see
+        # admission.py); always clamped to [1, capacity] so a policy bug
+        # can shrink concurrency but never exceed the static ceiling
+        self.capacity_fn = capacity_fn
         self._queues: dict[str, deque[_Ticket]] = {}
         self._passes: dict[str, float] = {}
         self._vtime = 0.0
@@ -136,6 +144,15 @@ class FairScheduler:
         self._last_user = user
         ticket.event.set()
 
+    def _capacity_now(self) -> int:
+        if self.capacity_fn is None:
+            return self.capacity
+        return min(self.capacity, max(1, int(self.capacity_fn())))
+
+    def notify_capacity(self):
+        """Re-check dispatch after the dynamic capacity_fn value changes."""
+        self._maybe_dispatch()
+
     def _maybe_dispatch(self):
         if self._exclusive_active is not None:
             return
@@ -153,7 +170,7 @@ class FairScheduler:
                 self._exclusive_active = ticket
                 return
 
-        while len(self._active) < self.capacity:
+        while len(self._active) < self._capacity_now():
             user = self._pick()
             if user is None:
                 return
@@ -236,7 +253,7 @@ class FairScheduler:
 
     def status(self) -> dict:
         active_users = list(self._active.values())
-        return {
+        out = {
             "busy_user": active_users[0] if len(active_users) == 1 else None,
             "active": active_users,
             "capacity": self.capacity,
@@ -246,3 +263,6 @@ class FairScheduler:
                        if any(not t.abandoned for t in q)},
             "resident_slots": {s: k[:8] for s, k in self._slot_convo.items()},
         }
+        if self.capacity_fn is not None:
+            out["allowed"] = self._capacity_now()
+        return out

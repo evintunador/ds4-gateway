@@ -82,6 +82,17 @@ def print_status(s: dict):
     sched = s["scheduler"]
     queued = ", ".join(f"{u}:{n}" for u, n in sched["queued"].items()) or "empty"
     print(f"scheduler  busy: {sched['busy_user'] or 'idle'}  queued: {queued}")
+    admission = s.get("admission") or {}
+    if admission.get("enabled"):
+        if admission.get("no_endpoint"):
+            tstate = "fallback: engine has no /v1/slots"
+        elif admission.get("telemetry_ok"):
+            tstate = "telemetry ok"
+        else:
+            tstate = f"telemetry FAILING({admission.get('consecutive_failures', 0)})"
+        print(f"admission  {admission.get('allowed')}/{admission.get('ceiling')} lanes  "
+              f"budget {admission.get('budget_mb') or 0:.0f}MB  "
+              f"footprint {admission.get('footprint_mb') or 0:.0f}MB  {tstate}")
 
 
 def print_stats(status, days, recent=10):

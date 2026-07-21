@@ -19,6 +19,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
+from .admission import AdmissionPolicy
 from .backend import ModelManager
 from .identity import TS_LOGIN_HEADER, identify
 from .metrics import INFERENCE_PATHS, UsageLog
@@ -117,6 +118,19 @@ class Gateway:
             model_footprint_mb=cfg.get("watchdog", "model_footprint_mb",
                                        default=60000),
         )
+        # absence of [admission] (or enabled=false) preserves today's static
+        # capacity behavior exactly -- this is the rollback lever
+        self.admission = None
+        if cfg.get("admission", "enabled", default=False):
+            self.admission = AdmissionPolicy(
+                self,
+                poll_interval_s=cfg.get("admission", "poll_interval_s", default=5),
+                budget_fraction=cfg.get("admission", "budget_fraction", default=0.85),
+                slot_seed_mb=cfg.get("admission", "slot_seed_mb", default=600),
+                lane_reserve_min_mb=cfg.get("admission", "lane_reserve_min_mb",
+                                            default=1024),
+            )
+            self.sched.capacity_fn = lambda: self.admission.allowed
         self.usage = UsageLog(
             run_dir / "usage.jsonl",
             enabled=cfg.get("metrics", "enabled", default=True))
@@ -166,6 +180,8 @@ class Gateway:
             timeout=aiohttp.ClientTimeout(total=None, sock_read=14400))
         self._bg.append(asyncio.create_task(self.power.run()))
         self._bg.append(asyncio.create_task(self.watchdog.run()))
+        if self.admission:
+            self._bg.append(asyncio.create_task(self.admission.run()))
         self._bg.append(asyncio.create_task(self._model_startup()))
 
     async def _model_startup(self):
@@ -206,6 +222,7 @@ class Gateway:
             "backend": self.model.info(),
             "scheduler": self.sched.status(),
             "watchdog": self.watchdog.info(),
+            "admission": self.admission.info() if self.admission else {"enabled": False},
             "owner": self.owner,
             "state_dir": str(self.run_dir),
             "usage_log": str(self.usage.path),

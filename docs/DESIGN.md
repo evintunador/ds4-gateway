@@ -305,9 +305,29 @@ surprise-reload the model.
     hard-coded number. Supersedes "reopen 1M/6" in (1) as the end-state:
     1M/6 was an ungrounded initial guess, and the owner expects to tune the
     static point (e.g. 256k/8, 128k/16) from observed usage until this
-    lands. Goal ordering: no watchdog outage > capacity. Note: batched
-    eval traces are completion-ordered and not prefix-resumable
-    (acceptable at 3h17m).
+    lands. Goal ordering: no watchdog outage > capacity.
+    IMPLEMENTED 2026-07-21 (not yet deployed): split is engine-reports-facts
+    / gateway-decides. Fork 69d2b96 adds read-only `GET /v1/slots` (per-slot
+    pos + comp alloc/cap bytes from the lazy-grow counters, live
+    phys_footprint via task_info, batching flag, lane cap); validated with
+    the full engine QA bar (referees bitwise-OK, q1-q4 gate 4/4 pinned
+    counts) and live-smoke-tested (boot 41MB, first-touch ~4.5GB — matches
+    (1)'s floor numbers). Gateway side: `ds4gateway/admission.py` polls it
+    (5s) and varies admitted lanes 1..capacity (capacity is now a CEILING);
+    budget = budget_fraction (0.85) x live-read watchdog model_footprint_mb;
+    allowed = most lanes whose worst-case per-slot reserves (next comp grow
+    step, floored; seed cost for uncreated slots) fit in budget - measured
+    footprint. Unknown footprint, endpoint 404 (old build), >3 poll
+    failures, or batching=false all round DOWN to 1 lane — never 0 (comp
+    allocations never shrink while the process lives, so 0 would be a
+    silent permanent outage; the watchdog stays the independent backstop
+    and is untouched). Queued-not-shed at the boundary; shrink never
+    preempts active lanes. Deploy ordering: swap the model to a /v1/slots
+    build before (or right after) deploying the admission-enabled gateway,
+    else it serves 1-lane. Battery-tier budget = deferred follow-up
+    (owner decision 2026-07-21, with ceiling-stays-4 and cautious
+    fallback). Note: batched eval traces are completion-ordered and not
+    prefix-resumable (acceptable at 3h17m).
 - Known issues (2026-07-17, found during long-context benchmarking):
   - ~~512k prompts get an unexplained 400~~ NOT REPRODUCED (2026-07-17):
     the planned 512k leg of that benchmark was never actually run (owner

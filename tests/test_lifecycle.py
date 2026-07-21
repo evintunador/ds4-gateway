@@ -21,8 +21,8 @@ import aiohttp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-GW1, GW2, GW3 = 19003, 19004, 19005
-M_RED, M_YEL, M_WD = 18011, 18012, 18021
+GW1, GW2, GW3, GW4 = 19003, 19004, 19005, 19006
+M_RED, M_YEL, M_WD, M_ADM = 18011, 18012, 18021, 18031
 
 CONFIG = f"""
 [gateway]
@@ -221,6 +221,121 @@ async def run_tests(cfg_path, state_dir, procs):
             check("on via green", r.status == 200, r.status)
         code, _ = await chat(s, GW2)
         check("respawned and serving", code == 200, code)
+
+        print("== admission: dynamic lane count ==")
+        adm_dir = tempfile.mkdtemp(prefix="ds4gw-admission-")
+        adm_cfg = os.path.join(adm_dir, "config.toml")
+        with open(adm_cfg, "w") as f:
+            f.write(CONFIG.format(state_dir=adm_dir)
+                    .replace(f"port = {GW1}", f"port = {GW4}", 1)
+                    .replace(f"port = {M_RED}", f"port = {M_ADM}", 1)
+                    .replace(f"alt_port = {M_YEL}", f"alt_port = {M_ADM + 1}", 1)
+                    .replace("[scheduler]\nqueue_timeout_s = 30",
+                             "[scheduler]\nqueue_timeout_s = 30\ncapacity = 4\n"
+                             "max_queued_per_user = 10", 1)
+                    + "\n[watchdog]\ninterval_s = 30\nmodel_footprint_mb = 1000\n"
+                      "\n[admission]\nenabled = true\npoll_interval_s = 0.3\n"
+                      "budget_fraction = 0.85\nslot_seed_mb = 100\n"
+                      "lane_reserve_min_mb = 100\n")
+        # real footprint of the fake process is a few MB, nowhere near the
+        # 1000MB watchdog limit -- the real watchdog backstop stays untripped
+        # throughout while /fake/slots drives the *reported* telemetry
+        env = {**os.environ, "FAKE_DS4_CHAT_DELAY": "0.4"}
+        gw4 = subprocess.Popen([sys.executable, "-m", "ds4gateway",
+                                "--config", adm_cfg], cwd=ROOT, env=env)
+        procs.append(gw4)
+        await wait_backend_running(s, GW4)
+
+        async def fake_slots(overrides):
+            async with s.post(f"http://127.0.0.1:{M_ADM}/fake/slots",
+                              json=overrides) as r:
+                return await r.json()
+
+        async def fake_stats_reset():
+            async with s.post(f"http://127.0.0.1:{M_ADM}/fake/stats/reset") as r:
+                return await r.json()
+
+        async def fake_stats():
+            async with s.get(f"http://127.0.0.1:{M_ADM}/fake/stats") as r:
+                return await r.json()
+
+        async def wait_admission(pred, timeout=10):
+            deadline = time.time() + timeout
+            last = None
+            while time.time() < deadline:
+                st = await status(s, GW4)
+                last = st["admission"]
+                if pred(last.get("allowed")):
+                    return last
+                await asyncio.sleep(0.2)
+            return last
+
+        def uniform_slots(created, comp_alloc_mb):
+            return [{"id": i, "created": created, "reserved": False,
+                     "pos": 300000 if created else 0, "ctx_size": 524288,
+                     "comp_alloc_bytes": comp_alloc_mb * 1024 * 1024,
+                     "comp_cap_bytes": 8_000_000_000, "last_used": 0}
+                    for i in range(4)]
+
+        await fake_slots({"phys_footprint_bytes": 100 * 1024 * 1024,
+                          "slots": uniform_slots(False, 0), "batching": True})
+        adm = await wait_admission(lambda a: a == 4)
+        check("shallow telemetry settles admission at the full ceiling",
+              adm and adm["allowed"] == 4, adm)
+
+        await fake_stats_reset()
+        results_b = await asyncio.gather(*(chat(s, GW4) for _ in range(8)))
+        stats_b = await fake_stats()
+        check("all 8 concurrent chats queue through rather than get shed",
+              all(code == 200 for code, _ in results_b), results_b)
+        check("backend concurrency never exceeded the admitted lane count",
+              stats_b["max_concurrent"] <= 4, stats_b)
+
+        # deep conversations: high footprint + large per-slot next-growth-step
+        # should shrink the admitted lane count well below the ceiling
+        await fake_slots({"phys_footprint_bytes": 600 * 1024 * 1024,
+                          "slots": uniform_slots(True, 50)})
+        adm = await wait_admission(lambda a: a is not None and a <= 2)
+        check("deepening conversations shrink allowed lanes to at most two",
+              adm and adm["allowed"] <= 2, adm)
+        shrunk_allowed = adm["allowed"]
+
+        await fake_stats_reset()
+        results_c = await asyncio.gather(*(chat(s, GW4) for _ in range(6)))
+        stats_c = await fake_stats()
+        check("all chats still succeed under the shrunk lane count",
+              all(code == 200 for code, _ in results_c), results_c)
+        check("backend concurrency respected the shrunk admitted lane count",
+              stats_c["max_concurrent"] <= shrunk_allowed,
+              (stats_c, shrunk_allowed))
+
+        await fake_slots({"batching": False})
+        adm = await wait_admission(lambda a: a == 1)
+        check("batching false forces admission down to one lane",
+              adm and adm["allowed"] == 1, adm)
+
+        final = await status(s, GW4)
+        check("watchdog stayed independent: never tripped for the admission gateway",
+              not final["backend"]["disabled"], final["backend"])
+        expected_keys = {"enabled", "allowed", "ceiling", "telemetry_ok",
+                         "no_endpoint", "consecutive_failures",
+                         "last_poll_age_s", "slots", "footprint_mb",
+                         "budget_mb", "headroom_mb", "reserves_mb", "cap"}
+        check("admission status exposes only the expected bookkeeping keys",
+              set(final["admission"]) == expected_keys, set(final["admission"]))
+        check("per-slot entries carry no fields beyond numeric/bool bookkeeping",
+              all(set(sl) == {"id", "created", "reserved", "pos", "comp_alloc_mb"}
+                  for sl in final["admission"]["slots"]),
+              final["admission"]["slots"])
+
+        print("== admission disabled by default (pre-existing sections) ==")
+        # GW1 (blue) already exited during the handoff section above; GW2
+        # (green) is still running and, like GW1, has no [admission] section
+        st2 = await status(s, GW2)
+        check("gateways without [admission] report it disabled",
+              st2["admission"] == {"enabled": False}, st2["admission"])
+        check("static-capacity scheduler status carries no 'allowed' key",
+              "allowed" not in st2["scheduler"], st2["scheduler"])
 
 
 def pid_alive(pid):

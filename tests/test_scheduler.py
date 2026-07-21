@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from ds4gateway.admission import compute_allowed  # noqa: E402
 from ds4gateway.scheduler import FairScheduler  # noqa: E402
 from ds4gateway.server import (Gateway, _convo_key,  # noqa: E402
                                _scheduler_from_config)
@@ -410,6 +411,153 @@ def test_capacity_validation():
     check("capacity must be positive", rejected)
 
 
+async def test_capacity_fn_shrink_does_not_preempt():
+    box = {"cap": 4}
+    s = FairScheduler(capacity=4, sticky_extra_turns=0, affinity_extra_turns=0,
+                      queue_timeout_s=5, capacity_fn=lambda: box["cap"])
+    leases = await asyncio.gather(*(s.acquire(f"u{i}", str(i)) for i in range(4)))
+    check("capacity_fn=4 grants all four leases", len(s._active) == 4, s.status())
+
+    box["cap"] = 2
+    check("shrinking capacity_fn does not preempt active leases",
+          len(s._active) == 4, s.status())
+
+    queued = asyncio.create_task(s.acquire("u4", "4"))
+    await asyncio.sleep(0)
+    check("shrunk capacity_fn blocks new grants beyond the dynamic value",
+          not queued.done(), s.status())
+
+    s.release(leases[0])
+    s.release(leases[1])
+    await asyncio.sleep(0)
+    check("dispatch keeps honoring the shrunk value after releases",
+          not queued.done() and len(s._active) == 2, s.status())
+
+    for lease in leases[2:]:
+        s.release(lease)
+    queued.cancel()
+    try:
+        await queued
+    except asyncio.CancelledError:
+        pass
+
+
+async def test_capacity_fn_grow_notifies_queued():
+    box = {"cap": 1}
+    s = FairScheduler(capacity=4, sticky_extra_turns=0, affinity_extra_turns=0,
+                      queue_timeout_s=5, capacity_fn=lambda: box["cap"])
+    first = await s.acquire("u0", "0")
+    queued = asyncio.create_task(s.acquire("u1", "1"))
+    await asyncio.sleep(0)
+    check("dynamic cap of one blocks a second ticket", not queued.done(), s.status())
+
+    box["cap"] = 3
+    check("bumping capacity_fn alone does not dispatch without a trigger",
+          not queued.done(), s.status())
+    s.notify_capacity()
+    granted = await asyncio.wait_for(queued, 1)
+    check("notify_capacity dispatches queued tickets once capacity_fn rises",
+          granted in s._active and len(s._active) == 2, s.status())
+    s.release(first)
+    s.release(granted)
+
+
+def test_capacity_fn_clamped_to_one_and_to_static_ceiling():
+    s = FairScheduler(capacity=3, capacity_fn=lambda: 0)
+    check("capacity_fn<=0 still admits at least one lane",
+          s._capacity_now() == 1, s._capacity_now())
+    s.capacity_fn = lambda: -5
+    check("negative capacity_fn clamps to one lane",
+          s._capacity_now() == 1, s._capacity_now())
+    s.capacity_fn = lambda: 10
+    check("capacity_fn above the static capacity clamps down to it",
+          s._capacity_now() == 3, s._capacity_now())
+    s.capacity_fn = None
+    check("no capacity_fn falls back to the static capacity",
+          s._capacity_now() == 3, s._capacity_now())
+
+
+def _fake_telemetry(sessions=4, lane_cap=4, batching=True,
+                    footprint_bytes=200_000_000, slots=None):
+    return {
+        "object": "ds4.slots",
+        "sessions": sessions,
+        "ctx": 524288,
+        "batching": batching,
+        "lane_cap": lane_cap,
+        "phys_footprint_bytes": footprint_bytes,
+        "slots": slots if slots is not None else [
+            {"id": i, "created": False, "reserved": False, "pos": 0,
+             "ctx_size": 524288, "comp_alloc_bytes": 0,
+             "comp_cap_bytes": 8_000_000_000, "last_used": 0}
+            for i in range(sessions)
+        ],
+    }
+
+
+def test_compute_allowed_generous_budget_fills_cap():
+    t = _fake_telemetry()
+    allowed, info = compute_allowed(t, budget_mb=100000, ceiling=4,
+                                    slot_seed_mb=600, lane_reserve_min_mb=1024)
+    check("fresh, shallow telemetry with generous budget admits the full cap",
+          allowed == info["cap"] == 4, (allowed, info))
+
+
+def test_compute_allowed_shrinks_as_slots_deepen():
+    shallow = _fake_telemetry(footprint_bytes=200_000_000)
+    deep_slots = [
+        {"id": i, "created": True, "reserved": False, "pos": 400000,
+         "ctx_size": 524288, "comp_alloc_bytes": 3_000_000_000,
+         "comp_cap_bytes": 8_000_000_000, "last_used": 0}
+        for i in range(4)
+    ]
+    deep = _fake_telemetry(footprint_bytes=12_000_000_000, slots=deep_slots)
+    allowed_shallow, _ = compute_allowed(shallow, 20000, 4, 600, 1024)
+    allowed_deep, _ = compute_allowed(deep, 20000, 4, 600, 1024)
+    check("deepening conversations monotonically shrink allowed lanes",
+          allowed_deep < allowed_shallow, (allowed_shallow, allowed_deep))
+
+
+def test_compute_allowed_batching_false():
+    t = _fake_telemetry(batching=False)
+    allowed, _ = compute_allowed(t, budget_mb=100000, ceiling=4,
+                                 slot_seed_mb=600, lane_reserve_min_mb=1024)
+    check("batching false forces a single lane regardless of headroom",
+          allowed == 1, allowed)
+
+
+def test_compute_allowed_headroom_floor():
+    t = _fake_telemetry(footprint_bytes=90_000 * 1024 * 1024)
+    allowed, info = compute_allowed(t, budget_mb=1000, ceiling=4,
+                                    slot_seed_mb=600, lane_reserve_min_mb=1024)
+    check("headroom below one reserve floors at one lane, never zero",
+          allowed == 1 and info["headroom_mb"] < 0, (allowed, info))
+
+
+def test_compute_allowed_uncreated_slot_uses_seed():
+    t = _fake_telemetry()
+    allowed, info = compute_allowed(t, budget_mb=100000, ceiling=4,
+                                    slot_seed_mb=9999, lane_reserve_min_mb=1)
+    check("uncreated slots reserve slot_seed_mb",
+          all(r == 9999 for r in info["reserves_mb"]), info["reserves_mb"])
+
+
+def test_compute_allowed_unknown_footprint_is_serial():
+    t = _fake_telemetry(footprint_bytes=0)
+    allowed, info = compute_allowed(t, budget_mb=100000, ceiling=4,
+                                    slot_seed_mb=600, lane_reserve_min_mb=1024)
+    check("missing/zero footprint telemetry rounds down to one lane",
+          allowed == 1 and info["footprint_mb"] is None, (allowed, info))
+
+
+def test_compute_allowed_cap_is_minimum_of_three():
+    t = _fake_telemetry(sessions=6, lane_cap=2)
+    allowed, info = compute_allowed(t, budget_mb=100000, ceiling=4,
+                                    slot_seed_mb=600, lane_reserve_min_mb=1024)
+    check("cap is min(ceiling, lane_cap, sessions)",
+          info["cap"] == 2 and allowed == 2, (allowed, info))
+
+
 def main():
     asyncio.run(test_affinity_prefers_resident())
     asyncio.run(test_affinity_disabled())
@@ -425,6 +573,16 @@ def main():
     asyncio.run(test_disable_lifecycle_clears_affinity())
     asyncio.run(test_watchdog_disable_clears_affinity())
     test_capacity_validation()
+    asyncio.run(test_capacity_fn_shrink_does_not_preempt())
+    asyncio.run(test_capacity_fn_grow_notifies_queued())
+    test_capacity_fn_clamped_to_one_and_to_static_ceiling()
+    test_compute_allowed_generous_budget_fills_cap()
+    test_compute_allowed_shrinks_as_slots_deepen()
+    test_compute_allowed_batching_false()
+    test_compute_allowed_headroom_floor()
+    test_compute_allowed_uncreated_slot_uses_seed()
+    test_compute_allowed_unknown_footprint_is_serial()
+    test_compute_allowed_cap_is_minimum_of_three()
     print(f"\n{PASS} passed, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
 
