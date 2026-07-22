@@ -287,8 +287,64 @@ surprise-reload the model.
     Metal referees bitwise-OK, q1-q4 gate 4/4 bitwise-exact, 30,474-token
     grow-parity dump sha-identical to the pre-change build, throughput A/B
     non-regressed (benchmarks/batch-throughput-ab-20260721-004737.json);
-    (2) MoE cross-lane expert grouping (throughput
-    headroom: MoE is 1.11x even on CPU while dense kernels hit 2-4x); (3) prefill
+    (2) MoE cross-lane expert grouping — CHARACTERIZED 2026-07-22
+    (step-0 study, no code changes; fork at 42297e6): recommendation is
+    CLOSE AS NOT WORTH BUILDING at the current shape, pending owner ack.
+    What the Metal batched decode path does today (this was the open
+    question): the lane-batched decode graph
+    (metal_graph_eval_batch_to_output_norm, ds4.c ~20295) already batches
+    every DENSE stage across lanes — q_a/kv/q_b/attn_out projections and
+    the shared expert run as one decode-batch matmul per layer with the
+    weight matrix read ONCE (that is where the 2-4x dense batching win
+    comes from) — but the routed-MoE stage is encoded PER LANE through the
+    singleton call (ds4_gpu_routed_moe_one_tensor, slots6 pair-swiglu +
+    down-sum6 kernels, ~2 dispatches per lane per layer, expert weights
+    bound per selected slot). No cross-lane weight-read sharing exists at
+    decode; the truly batched MoE entry (ds4_gpu_routed_moe_batch_tensor,
+    n_tokens>1) is reached only by token-batched PREFILL, where the >=32
+    token mm_id path already does expert-major grouping via a work map.
+    Why grouping decode can't win much (measured/derived, DS4 Flash =
+    256 routed experts, 6 used/lane, all 43 layers MoE): per-expert weight
+    bytes are gate/up IQ2_XXS 2.16MB each + down Q2_K 2.75MB = 7.08MB, so
+    each lane streams 6*43*7.08MB = 1.83GB of routed weights per decode
+    step — ~70-75% of all per-step weight traffic at B=4. Cross-lane
+    grouping can only deduplicate reads where lanes SELECT THE SAME
+    EXPERT in the same layer that step, and with 6-of-256 routing that
+    overlap pool is tiny: expected duplicate fraction is 3.5% of routed
+    reads at B=4 (live ceiling) and 7.8% at B=8 under near-uniform
+    routing. Near-uniform is what the model actually does: the layer-0..2
+    token-hash tables (blk.*.ffn_gate_tid2eid read straight out of the
+    GGUF) are balanced to max expert share 0.44% (uniform = 0.39%) with
+    measured 2-token expert-set overlap 0.142/6 — exactly the uniform
+    prediction — and the CPU batch-MoE kernel, which ALREADY groups by
+    expert and is bitwise-exact, measured only 1.18x@B=4 / 1.11x@B=8 on
+    real fixtures (fork 68509cb), i.e. consistent with the uniform-overlap
+    model and ruling out hidden cross-lane routing skew on real workloads.
+    Bitwise ceiling is lower still: only the gate/up stage (61% of routed
+    bytes) can be grouped with exact-stream equality (per-pair outputs are
+    pure functions); expert-major down-projection inherently restructures
+    the current kernels' fused per-token 6-slot accumulation, so it fails
+    the bitwise bar and would need the owner-approved McNemar protocol
+    (TODO 7 noise floor still unrun). Net end-to-end ceiling: ~1.5-2.5%
+    at B=4, ~4-6% at B=8 — and that assumes the GPU cache currently
+    captures zero duplicate reads. A cheap dispatch-merge variant (encode
+    decode MoE once at n_tokens=B via the existing batch entry instead of
+    per lane, saving ~260 dispatches/step at B=4) was considered and
+    rejected: ~1% expected, and slots6-vs-id kernel bitwise equivalence
+    is unproven by any referee. Not measured (needs an owner-coordinated
+    off/on window, ~15min, second model process otherwise forbidden):
+    Metal wall-clock stage shares via DS4_METAL_DECODE_STAGE_PROFILE=1
+    (singleton path stages incl. routed_moe) and
+    DS4_METAL_MOE_STAGE_PROFILE=1 (inside the batch entry) at B=2/4/8
+    over tests/batch-fixtures/lanes/, plus a real router-layer overlap
+    trace (--expert-profile exists but force-disables batching —
+    singleton-only selection stats, fine for overlap collection). Those
+    could only move the ceiling within ~2x of the numbers above, not
+    change the verdict. Revisit trigger: lane ceiling raised to >=8 AND
+    measured routed_moe wall-clock share >=60% AND measured cross-lane
+    overlap >=2x uniform. (Artifact-path note: the throughput A/B JSONs
+    cited here and in (1) live under ~/.local/state/ds4-gateway/
+    benchmarks/, not a repo benchmarks/ dir.) (3) prefill
     interleaving / de-prioritization (a huge cold prefill still monopolizes the
     worker and blocks other lanes); (4) SSE streaming through batched lanes;
     (5) RESOLVED 2026-07-21 (fork 6dd3e84, NOT yet deployed — owner decides
