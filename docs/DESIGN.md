@@ -334,8 +334,28 @@ surprise-reload the model.
     (iv) injection hygiene: step counter resets per setenv, markers
     disarmed on session free, ds4-server warns loudly at startup if the
     injection env is set. Full ladder re-run green on the fixed build
-    (referees, integration, q1-q4 4/4 exact pinned counts);
-    (6) 32k parity regime (fixtures prefilled
+    (referees, integration, q1-q4 4/4 exact pinned counts).
+    SECOND REVIEW ROUND (three reviewers, no blocking bugs; fixes landed
+    same night): (v) exclusion is no longer permanent — an excluded lane
+    re-probes one gather every 64 decode steps (deliberate policy:
+    transient causes recover their batching win; persistent causes cost
+    one failed gather per window, ~1.5% bound — verified live: sticky
+    scenario shows rejects=2 for a 96-token run, one exclusion + one
+    re-probe, vs one-per-token pre-fix); (vi) /v1/slots adds a live
+    batch_excluded_now gauge (what the future admission-policy consumer
+    actually wants) and all batch_* counters are now relaxed-atomic
+    (__atomic builtins; they were a benign-in-practice data race, made
+    well-defined before the gateway grows a consumer); (vii) sticky mode
+    got a fast C-level referee section (persistence, absence when the
+    session is unbatched, singleton unaffected, disarm on unset);
+    (viii) a leftover injection env var can no longer silently corrupt
+    results in ANY binary: the engine prints a loud stderr banner on
+    first arm, and ds4-eval refuses to run outright (eval outputs feed
+    pinned baselines). Known deliberate coverage gap recorded in the
+    fork QA doc: no test drives a REAL grow-allocation failure through
+    metal_graph_grow_comp's rollback (transactionality rests on
+    three rounds of code review; instrumenting the GPU allocator was
+    judged riskier than the coverage). (6) 32k parity regime (fixtures prefilled
     under tests/batch-fixtures/lanes-32k/); (7) eval noise floor via
     `SEEDS="2 3" tests/run_full92_ci.sh` on an idle night; (8) dynamic
     batch-vs-context policy (owner-elucidated 2026-07-20, first statement of
