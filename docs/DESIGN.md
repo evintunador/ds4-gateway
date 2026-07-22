@@ -317,7 +317,25 @@ surprise-reload the model.
     transparent with byte-identical outputs; solo culprit errors alone,
     survivor byte-identical; inflight errors the batch). Gateway behavior
     unchanged (engine+ds4-server only); lifecycle/e2e suites pass
-    untouched; (6) 32k parity regime (fixtures prefilled
+    untouched. REVIEW FIXES same day (fork 08bc9c5): (i) a
+    persistently-REJECTED lane (the lane-local FFN path check can flip on
+    mid-generation) used to re-poison every gather and silently serialize
+    the whole batch — the server now batch-excludes a rejected lane for
+    the rest of its request (survivors keep batching; the excluded lane
+    decodes singleton alongside); (ii) recovery is now observable:
+    rate-limited server log on pre-flight failures + /v1/slots exports
+    batch_steps / batch_lane_rejects / batch_solo_fallbacks /
+    batch_inflight_failures (gateway admission ignores unknown fields
+    today; wiring them into policy is future work); (iii) committed
+    live-server integration test (fork tests/test_lane_recovery_server.py)
+    drives the REAL worker-loop branch over HTTP incl. a sticky-rejection
+    regression (culprit excluded after exactly one reject, survivors kept
+    batching, all outputs byte-identical to uninjected baseline);
+    (iv) injection hygiene: step counter resets per setenv, markers
+    disarmed on session free, ds4-server warns loudly at startup if the
+    injection env is set. Full ladder re-run green on the fixed build
+    (referees, integration, q1-q4 4/4 exact pinned counts);
+    (6) 32k parity regime (fixtures prefilled
     under tests/batch-fixtures/lanes-32k/); (7) eval noise floor via
     `SEEDS="2 3" tests/run_full92_ci.sh` on an idle night; (8) dynamic
     batch-vs-context policy (owner-elucidated 2026-07-20, first statement of
