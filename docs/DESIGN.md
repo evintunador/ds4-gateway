@@ -291,8 +291,33 @@ surprise-reload the model.
     headroom: MoE is 1.11x even on CPU while dense kernels hit 2-4x); (3) prefill
     interleaving / de-prioritization (a huge cold prefill still monopolizes the
     worker and blocks other lanes); (4) SSE streaming through batched lanes;
-    (5) lane-local failure recovery (a batched-step failure currently errors the
-    whole batch, ds4_server.c ~11595); (6) 32k parity regime (fixtures prefilled
+    (5) RESOLVED 2026-07-21 (fork 6dd3e84, NOT yet deployed — owner decides
+    when to swap-model while TODO (8) bakes): lane-local failure recovery.
+    Chosen semantics, from the failure taxonomy rather than generic rollback
+    machinery: every failure BEFORE the shared Metal command batch is
+    submitted (lane validation, batch workspace alloc, per-lane comp-KV
+    lazy-grow — the grow is transactional alloc-new/copy/free, old buffers
+    stay live on failure) mutates NOTHING, so the engine's new
+    ds4_session_eval_batch_status() reports it as a lane-attributable
+    pre-flight rejection (per-lane OK/UNTOUCHED/REJECTED/FAILED); only a
+    post-submission command-buffer failure taints lanes, and it taints all
+    of them (FAILED, sessions invalidated — unchanged from before). On
+    failure the server errors ONLY FAILED lanes; every other lane is
+    evaluated through the singleton path with its already-sampled pending
+    token (RNG never re-advances; batch==singleton is bitwise by the parity
+    contract), so a REJECTED culprit (e.g. real grow OOM) errors alone via
+    its own singleton failure and survivors lose nothing: blast radius = 1
+    lane, and no synchronized agent-retry storms from batch-wide errors.
+    Verified by a new deterministic fault-injection referee (ds4_test
+    --metal-session-batch-fault; DS4_TEST_DECODE_BATCH_FAIL env, modes
+    grow/solo/inflight): injected failure on lane k errors only k,
+    survivors' logits BITWISE identical to an uninjected run. Full ladder
+    green on-model: both session-batch referees bitwise-OK, q1-q4 gate 4/4
+    exact pinned counts, and a real-server scratch-port smoke (grow-reject
+    transparent with byte-identical outputs; solo culprit errors alone,
+    survivor byte-identical; inflight errors the batch). Gateway behavior
+    unchanged (engine+ds4-server only); lifecycle/e2e suites pass
+    untouched; (6) 32k parity regime (fixtures prefilled
     under tests/batch-fixtures/lanes-32k/); (7) eval noise floor via
     `SEEDS="2 3" tests/run_full92_ci.sh` on an idle night; (8) dynamic
     batch-vs-context policy (owner-elucidated 2026-07-20, first statement of
