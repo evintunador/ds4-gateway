@@ -345,8 +345,100 @@ surprise-reload the model.
     overlap >=2x uniform. (Artifact-path note: the throughput A/B JSONs
     cited here and in (1) live under ~/.local/state/ds4-gateway/
     benchmarks/, not a repo benchmarks/ dir.) (3) prefill
-    interleaving / de-prioritization (a huge cold prefill still monopolizes the
-    worker and blocks other lanes); (4) SSE streaming through batched lanes;
+    interleaving / de-prioritization — STEP-0 STUDY 2026-07-22 (no code
+    changes; fork at 42297e6): recommendation is BUILD option A
+    (cooperative chunked interleave in the worker loop) and REJECT option
+    B (second Metal command queue), pending owner sign-off. Traced shape
+    of the hole: worker_main (ds4_server.c ~11560 at this HEAD, the sole
+    engine thread) calls generation_lane_prepare (~10419) inline; prepare
+    runs the cache-selection cascade + disk-KV restore + ONE
+    ds4_session_sync call (ds4.c ~27820) whose internal chunk loop
+    (metal_graph_prefill_chunked_range ~21976) runs ALL prefill_cap=4096
+    chunks to completion — only escape is user-cancel, no yield — so
+    every other lane's decode gather waits the full 10-240min. Why A is
+    cheap (three traced properties): (i) a chunk boundary is already a
+    clean resume point — the range entry takes an explicit start (=n_past)
+    and is production-called with start>0 (checkpoint-extension branch
+    ~27918; prepare's own two-call cold-store split uses the same seam),
+    s->checkpoint is updated per chunk from inside the loop (~27793), and
+    all durable state at a boundary lives in the session's own graph
+    tensors — the shared batch_* pool is documented call-scoped, nothing
+    survives a chunk; (ii) decode is tensor-disjoint from prefill scratch
+    — lane-batched decode uses ds4_gpu_decode_batch_workspace + per-graph
+    single-token tensors and binds neither the 39-tensor batch_* pool nor
+    the bulk indexer scores (audited at HEAD; matches 1345d90's own
+    note); the one exception is MTP N-token verify on the SINGLETON
+    decode path (verify_suffix_tops / verify_decode2_exact bind the
+    pool), safe for the same reason interleave is — single thread, every
+    pool consumer self-contained upload->encode->commit+wait; (iii)
+    parity argument — serialized session state (save_payload ~25325)
+    contains only per-session tensors (raw ring, comp caches, compressor
+    state, counts, checkpoint, logits), scratch is never serialized, and
+    every chunk/decode step fully drains the ONE global queue before the
+    next consumer touches shared scratch, so decode steps for OTHER
+    sessions between chunks structurally cannot perturb the prefilling
+    session's bytes (must still be PROVEN by referee, not assumed).
+    Proposed shape: hoist the chunk loop into the worker — a new lane
+    phase runs one chunk per outer iteration via the existing start>0
+    entry, then the normal decode gather runs; ALSO allow a whole small
+    prepare for another lane between chunks (decode-only interleave is
+    not enough — a newly-arrived request still needs its own prefill
+    before first token); serial-prefill contract holds because chunks and
+    prepares alternate on one thread, never overlap; one huge prefill in
+    flight at a time, a second huge one queues FIFO (chunk-round-robin
+    between two huge prefills would double both wall times). Numbers
+    (bases: 4096-token chunk at the measured ~115 tok/s @128k depth =
+    ~36s, faster shallow; batched decode step at B=4 = ~0.11s, from
+    28.3s/256 steps in the 20260721-004737 A/B, measured shallow): with R
+    decode steps per chunk boundary, per-lane decode rate during a big
+    prefill = R/(t_chunk + 0.11R) and prefill stretch = 1 + 0.11R/t_chunk
+    — chunk size sets only jitter (worst decode stall = one chunk-eval),
+    the ratio sets the rates: R~330 at 4096-chunks gives decode ~4.5
+    tok/s/lane at 2.0x stretch; the same split at 1024-chunks (R~82)
+    gives the same rates at ~9s jitter instead of ~36s. Interleave only
+    engages when other lanes are pending — zero cost on an idle box.
+    Ceiling math (fairness to the prefill): bounding R also bounds
+    starvation (stretch<=2x means prefill keeps >=50% of the worker);
+    worst live cold prefill (90% of 512k ~ 472k tok) ~ 4100s
+    uninterrupted -> ~8200s at 2x, still under sock_read 14400s, BUT a
+    future 1M reopen (943k ~ 8207s) at 2x -> ~16400s breaks it — so the
+    gateway phase moves liveness from silence-based to progress-based:
+    admission already polls /v1/slots (5s) and slots already export
+    per-slot pos; kill on no-progress instead of no-bytes, and this
+    naturally packages with TODO (8) follow-up (a) (estimate
+    prefill/restore size from conversation token count pre-dispatch).
+    Why B is rejected: EVERY quiesce-then-free/rebind pattern in the
+    engine (prefill-pool ensure, bulk-scratch reserve, comp-KV lazy-grow
+    at all its sites, streaming-expert-cache seqs, model-buffer/transient
+    caches) synchronizes ONLY the single global g_queue (ds4_metal.m ~45;
+    ds4_gpu_synchronize drains g_batch_cb/g_pending_cbs only) — a second
+    queue is invisible to all of them: a comp-KV grow racing a second
+    queue's in-flight reads is a torn live-prefix copy (silent
+    corruption; use-after-free under DS4_METAL_UNRETAINED_COMMAND_BUFFERS
+    since unretained command buffers don't pin the freed MTLBuffer); the
+    un-mutexed g_batch_cb/g_batch_enc/g_pending_cbs funnel — every kernel
+    call in the codebase — would need per-queue restructuring plus
+    locking; the shared pool would need a second ~4.15GB pool (~20% of
+    the 20.4GB admission budget) or prefill-vs-prefill exclusion anyway;
+    and the payoff over A is small — one bandwidth-bound GPU yields
+    little true overlap, and A already delivers the user-visible property
+    (decode proceeds during a big prefill) with a tunable knob instead of
+    a Metal-submission-layer rewrite. Revisit B only if chunk-granularity
+    jitter proves unacceptable under real traffic. Open unknowns (not
+    blockers): prefill throughput at chunk 1024 vs 4096 (mm_id /
+    expert-major efficiency; DS4_METAL_PREFILL_CHUNK override already
+    exists — ~15min owner-window measurement); prefill rate beyond 136k
+    depth (extrapolated only); whether --mtp is ever live (MTP lanes
+    decode singleton and their verify binds the pool — referee must cover
+    that mix if so). Validation bar for the build (all of fork QA plus):
+    new interleave referee — interleaved vs uninterrupted prefill bitwise
+    on logits AND serialized session state with decode activity on other
+    lanes between chunks (fault-injection-style env, precedent
+    --metal-session-batch-fault); scratch-port live-server test (small
+    request completes at normal latency and byte-identical while a big
+    prefill is in flight; precedent tests/test_lane_recovery_server.py);
+    q1-q4 seeded gate exact pinned counts; decode-throughput A/B
+    non-regression; gateway e2e/lifecycle green. (4) SSE streaming through batched lanes;
     (5) RESOLVED 2026-07-21 (fork 6dd3e84, NOT yet deployed — owner decides
     when to swap-model while TODO (8) bakes): lane-local failure recovery.
     Chosen semantics, from the failure taxonomy rather than generic rollback
@@ -497,7 +589,13 @@ surprise-reload the model.
     blocking every other request. Once Phase A lands, also add prefill
     de-prioritization — run a huge prefill on its own Metal command queue
     (the Metal equivalent of a CUDA stream) so it can proceed concurrently
-    with normal-latency requests instead of blocking them.
+    with normal-latency requests instead of blocking them. SUPERSEDED
+    2026-07-22 by the TODO (3) step-0 study above: the own-queue sketch
+    predates the shared prefill scratch pool and the engine's
+    single-queue quiesce discipline (every free/rebind synchronizes only
+    g_queue); recommended direction is cooperative chunked interleave on
+    the one queue, with gateway liveness moving from silence-based
+    (sock_read) to progress-based (/v1/slots pos).
 - ~~Owner dashboard for activity history~~ shipped 2026-07-17: `ds4ctl stats`
   extended with per-user avg latency/TTFT, an `err` outcome bucket (502/other
   — previously invisible), and `--recent N` for a chronological event
