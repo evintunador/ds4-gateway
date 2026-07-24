@@ -438,7 +438,78 @@ surprise-reload the model.
     request completes at normal latency and byte-identical while a big
     prefill is in flight; precedent tests/test_lane_recovery_server.py);
     q1-q4 seeded gate exact pinned counts; decode-throughput A/B
-    non-regression; gateway e2e/lifecycle green. (4) SSE streaming through batched lanes;
+    non-regression; gateway e2e/lifecycle green.
+    PHASE A BUILT 2026-07-23 (fork e7673cc, NOT deployed — owner approved
+    "build option A phased" after the step-0 study above; this is phase A,
+    cooperative chunked interleave on the one worker thread/queue). New
+    ds4_session_yield_fn hook (ds4.h/ds4.c) fires once per completed chunk
+    from inside metal_graph_prefill_chunked_range, always after that
+    chunk's command batch is committed+waited, threaded through both
+    chunked-prefill entry points (fresh-cold and checkpoint-resume)
+    exactly like the existing cancel hook. Server: worker_main's
+    decode-gather/eval/consume/finalize body is now worker_decode_round(),
+    called both once per normal outer iteration and, in a budgeted loop,
+    from a new worker_prefill_yield() armed around each lane's
+    generation_lane_prepare() — decode for every other already-READY lane
+    runs between chunks, budgeted to last_chunk_seconds x
+    DS4_PREFILL_INTERLEAVE_ALPHA (default 1.0 ⇒ worst-case 2x prefill
+    stretch, per the step-0 math above; 0 disables cleanly, no rebuild —
+    the rollback lever). Load-bearing reentrancy fix: worker_decode_round
+    never compacts lanes[] — a yield can be many stack frames deep inside
+    another lane's generation_lane_prepare, and the existing
+    swap-and-shrink compaction would relocate or zero that lane's struct
+    out from under the paused caller; compaction stays solely in
+    worker_main, strictly after the whole per-lane PREPARE loop (every
+    nested yield included) for an outer iteration returns. nlanes is
+    captured by value into the yield context — admission always completes
+    before the PREPARE loop that arms yields and nothing re-admits
+    mid-iteration, so it is stable for the yield's whole lifetime. Review
+    fix same session: a lane that finished decoding during a yield-nested
+    round used to sit at phase SIGNAL unretired (response bytes already
+    written, but the job wasn't marked done nor its slot released until
+    the WHOLE prefill call eventually returned, possibly hours later) —
+    generation_lane_signal() touches only its own lane, never
+    lanes[]/nlanes, so it's exactly as safe to call eagerly from inside
+    worker_decode_round as from the old deferred sweep; the sweep now
+    retires lanes already at DONE (signaled eagerly) alongside SIGNAL
+    (prepare failed, still deferred — that path isn't nested). New
+    referee ds4_test --metal-prefill-interleave forces
+    DS4_METAL_PREFILL_CHUNK=64 so a modest fixture prompt crosses several
+    chunk boundaries, arms the yield hook to run real
+    ds4_session_eval_batch_status decode steps on other sessions between
+    chunks, and asserts final logits and the full serialized
+    session-state snapshot are bitwise-identical to an uninterrupted
+    baseline. Validated so far (no model available this session): full
+    Metal build clean, CPU compile-check clean (rm+rebuilt Metal after,
+    per the make-cpu gotcha), git diff --check clean, an independent
+    code-reviewer pass over the full diff (lane lifetime/reentrancy,
+    nlanes stability, server_bind_slot/s->cur correctness, the bitwise-
+    parity argument, referee fidelity) found no correctness defect beyond
+    the deferred-signal issue fixed above. NOT yet run on-model: the new
+    referee itself, the full session-batch/fault referee ladder, q1-q4
+    seeded gate, the scratch-port live-server integration test, and the
+    decode-throughput A/B from the validation bar above — all need an
+    owner-coordinated window (a second model process next to the live one
+    is forbidden; this fork checkout's binaries were rebuilt Metal but
+    never run against real weights this session). Two LOW findings from
+    review, not fixed (deliberately, pending owner input / low value):
+    (a) SSD-streaming prefill (metal_graph_prefill_decode_streaming_range)
+    was not given the yield parameter, so interleaving is a silent no-op
+    under --ssd-streaming — fine for the resident production config, but
+    worth knowing if streaming is ever turned on live; (b) the 2x
+    worst-case stretch bound is soft — it bounds loop-entry, not a single
+    worker_decode_round's own duration, so a large batch step or a
+    finalize that itself triggers a mini re-prefill can overshoot it.
+    Gateway phase (progress-based /v1/slots liveness replacing sock_read's
+    silence timer) deliberately NOT built this session: the step-0 math
+    showed today's live config (512k/4) keeps the worst case (~8200s at
+    2x stretch) comfortably under the 14400s ceiling already — the
+    silence timer only breaks if ctx is later widened toward 1M, an
+    open owner decision that hasn't happened. Rushing a change to the
+    live request-kill path with no way to test it against a real slow
+    prefill this session was judged worse than deferring it with the
+    trigger condition on record: build it before (or as part of) any
+    future ctx-ceiling widening. (4) SSE streaming through batched lanes;
     (5) RESOLVED 2026-07-21 (fork 6dd3e84, NOT yet deployed — owner decides
     when to swap-model while TODO (8) bakes): lane-local failure recovery.
     Chosen semantics, from the failure taxonomy rather than generic rollback
