@@ -509,7 +509,72 @@ surprise-reload the model.
     live request-kill path with no way to test it against a real slow
     prefill this session was judged worse than deferring it with the
     trigger condition on record: build it before (or as part of) any
-    future ctx-ceiling widening. (4) SSE streaming through batched lanes;
+    future ctx-ceiling widening.
+    ON-MODEL VALIDATION 2026-07-30 (fork e7673cc, Metal rebuilt clean this
+    session, banner confirmed "Metal device Apple M5 Max, 128.00 GiB RAM" —
+    real weights, ~80.7GB mapped): full referee ladder green — metal-kernels,
+    metal-session-batch (12,669,440 logits), metal-session-batch-4k
+    (5,688,320 logits), metal-session-batch-fault (culprit isolated at step
+    2, 3 survivors bitwise), metal-session-batch-timing (1.33x batch
+    speedup, unregressed), metal-shared-gate-up-batch-timing (1.01x fused
+    speedup), --server, logprob-vectors, local-golden-vectors,
+    self-test-extractors all OK. The new metal-prefill-interleave referee
+    itself: 13 chunk yields, logits AND the full 34,781,648-byte serialized
+    session state bitwise-identical to the uninterrupted baseline — the
+    parity argument in the step-0 study above is now PROVEN, not assumed.
+    q1-q4 seeded gate: 4/4 passed at exact pinned counts (q1 B/1724, q2
+    C/439, q3 70/840, q4 C/6946), run at --power 50 for thermal management
+    (laptop on battery). Decode-throughput A/B (idle box, no concurrent big
+    prefill, ctx=32768/sessions=4, direct-to-server bypassing the gateway):
+    alpha=1.0 gave 33.7->38.7 tok/s (1.15x); alpha=0 gave 34.1->37.5 tok/s
+    (1.10x) — statistically the same, confirming zero idle-box cost from
+    the interleave code path (JSONs saved to
+    ~/.local/state/ds4-gateway/benchmarks/batch-throughput-ab-todo3-phaseA-
+    alpha{0.0,1.0}.json). Gateway tests/test_e2e.py (32/32) and
+    tests/test_lifecycle.py (33/33) stay green (mock/fake, no real model,
+    unaffected by this engine-side change as expected).
+    SCOPE GAP FOUND (new, not previously documented as a LOW finding): a new
+    live-server integration test (tests/test_prefill_interleave_server.py in
+    the fork, committed alongside this entry) sent a small request ~0.3s
+    after a ~6000-token cold-prefill request to a fresh 2-session server
+    with nothing else active. Server log showed the small request's session
+    slot was not created until AFTER the big prefill's "prompt done" line —
+    it was not serviced at all during the ~132s prefill (a 2.5x stretch over
+    the 53s alpha=0 baseline, above the documented ~2x worst case), and its
+    latency (135.4s) tracked the big prefill's completion almost exactly.
+    Root cause, confirmed by reading worker_main/worker_prefill_yield
+    (ds4_server.c ~11778-11840): the yield hook's decode budget loop only
+    calls worker_decode_round over `ctx->lanes`/`ctx->nlanes`, a snapshot
+    taken BEFORE the per-lane PREPARE loop starts and never grown mid-
+    iteration (matches the function's own comment, "nothing re-admits
+    mid-iteration"); new lanes are only admitted via dequeue_nowait at the
+    TOP of worker_main's outer loop, which cannot run again until every
+    currently-PREPARE-phase lane's entire generation_lane_prepare() call —
+    i.e. the WHOLE big prefill — returns. So phase A as built only
+    interleaves decode for lanes that are ALREADY in the array (already
+    admitted, already past their own prepare) when a big prefill's PREPARE
+    begins — exactly what the metal-prefill-interleave referee validates.
+    It does NOT implement the step-0 study's "ALSO allow a whole small
+    prepare for another lane between chunks (... a newly-arrived request
+    still needs its own prefill before first token)" — that half of the
+    original proposed shape was never built, and neither of the two LOW
+    findings recorded at build time mentioned this narrower scope. Net
+    effect: an existing already-active conversation's decode is protected
+    from a big prefill that starts after it (proven bitwise-correct and
+    non-regressed above) — but a brand-new request that arrives while a big
+    prefill is already the only lane in flight still queues for the whole
+    prefill, same as before phase A. Presented to the owner 2026-07-30;
+    decision: already-active-lane protection is accepted as sufficient
+    value on its own — admitting a new lane mid-prefill (phase A-2) is NOT
+    being built this session. Revisit trigger: if real traffic shows brand-
+    new arrivals during big prefills causing user-visible complaints despite
+    this, worker_prefill_yield's admission snapshot is the place to extend
+    (call generation_lane_admit + a bounded generation_lane_prepare for one
+    newly-queued job inside the yield budget loop, then fold it into
+    ctx->lanes for subsequent yields in the same prepare call — not
+    attempted here). Not deployed; gateway progress-based liveness phase
+    still deferred per the trigger condition above.
+    (4) SSE streaming through batched lanes;
     (5) RESOLVED 2026-07-21 (fork 6dd3e84, NOT yet deployed — owner decides
     when to swap-model while TODO (8) bakes): lane-local failure recovery.
     Chosen semantics, from the failure taxonomy rather than generic rollback
