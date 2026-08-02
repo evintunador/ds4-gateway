@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -148,9 +149,32 @@ def _post_chat(messages, max_tokens, timeout_s):
     except Exception as e:
         return None, "%s (%s)" % (UNREACHABLE_HINT, e)
     try:
-        return body["choices"][0]["message"]["content"], None
+        choice = body["choices"][0]
+        message = choice["message"]
     except (KeyError, IndexError, TypeError):
         return None, "unexpected response shape from the local model"
+
+    # This is a reasoning model: ds4-server splits chain-of-thought into
+    # `reasoning_content` and leaves `content` as the actual answer. Return
+    # only the answer -- the reasoning is noise in the caller's context, which
+    # is the token budget this whole tool exists to protect.
+    text = (message.get("content") or "").strip()
+    truncated = choice.get("finish_reason") == "length"
+    if not text:
+        # Ran out of budget before the model finished thinking. Say so plainly
+        # rather than handing back a severed chain of thought as if it were an
+        # answer -- an agent that can't tell the difference will act on it.
+        reasoning = (message.get("reasoning_content") or "").strip()
+        if truncated or reasoning:
+            return None, ("the local model hit its token limit while still "
+                          "reasoning and produced no answer; retry this call "
+                          "ONCE with a larger max_tokens, or do the sub-task "
+                          "yourself")
+        return None, "the local model returned an empty response"
+    if truncated:
+        text += "\n\n[truncated: hit max_tokens -- rerun with a larger limit "
+        text += "if you need the rest]"
+    return text, None
 
 
 def tool_ds4_ask(args):
@@ -333,6 +357,7 @@ def _handle(req):
 
 
 def main():
+    workers = []
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -343,7 +368,15 @@ def main():
             continue
         # Each call runs on its own thread: fan-out is the entire point, and a
         # serial loop would quietly convert a parallel dispatch into a queue.
-        threading.Thread(target=_handle, args=(req,), daemon=True).start()
+        t = threading.Thread(target=_handle, args=(req,), daemon=True)
+        t.start()
+        workers = [w for w in workers if w.is_alive()]
+        workers.append(t)
+    # stdin closed. Let in-flight calls finish and answer rather than dropping
+    # their replies on the floor -- daemon threads would die with the process.
+    deadline = time.time() + DEFAULT_TIMEOUT_S
+    for w in workers:
+        w.join(timeout=max(0.0, deadline - time.time()))
 
 
 if __name__ == "__main__":
