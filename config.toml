@@ -75,6 +75,27 @@ capacity = 4
 [scheduler.weights]
 "evintunador@github" = 4
 
+[agent]
+# Policy for clients that declare `X-DS4-Client: agent` -- a coding agent
+# (Claude Code / Codex) handing a sub-task to the local model instead of
+# burning API quota on it. These are scheduled as "<login>#agent", a separate
+# identity from the same human's interactive traffic.
+#
+# The design goal is that an agent NEVER has to ask permission before
+# dispatching: it fires, and if the laptop can't serve it promptly the gateway
+# sheds instantly with an error telling the agent to use its own cloud model.
+# So a 20-way fan-out self-limits to whatever [admission] currently allows and
+# the other ~17 fall back within milliseconds. Nothing on the client side needs
+# to know how many lanes this machine has.
+weight = 0.1          # stride weight: owner (4) and tailnet users (1) always win
+max_queued = 1        # waiting requests allowed; 0 = take a free lane or fail now
+queue_timeout_s = 15  # never let an agent block for minutes -- falling back is cheaper
+# Apply the [power] gate to agents even though they arrive over loopback and
+# therefore identify as the owner. Without this, unattended background fan-out
+# runs the laptop flat on battery; the owner's own interactive requests are
+# still exempt. Set false only if you want agents to run on battery too.
+battery_gated = true
+
 [admission]
 # Dynamic lane admission: instead of always filling [scheduler] capacity,
 # poll the engine's GET /v1/slots telemetry and vary admitted lanes between

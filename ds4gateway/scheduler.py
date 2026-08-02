@@ -179,10 +179,10 @@ class FairScheduler:
             self._grant(user, ticket)
 
     async def _acquire(self, user: str, convo_key: str | None,
-                       exclusive: bool) -> _Ticket:
+                       exclusive: bool, max_queued: int | None = None,
+                       timeout: float | None = None) -> _Ticket:
+        limit = self.max_queued if max_queued is None else max_queued
         q = self._queues.setdefault(user, deque())
-        if sum(not t.abandoned for t in q) >= self.max_queued:
-            raise QueueFull(user)
         if not q:
             # returning/new user starts at current virtual time, not zero,
             # so an idle user can't build up infinite priority
@@ -191,9 +191,21 @@ class FairScheduler:
         q.append(ticket)
         if exclusive:
             self._draining = True
+        # Dispatch FIRST, then apply the depth limit to whoever is still
+        # waiting. The old order (check, then dispatch) would make limit=0 --
+        # "take a free lane or fail immediately", which is what agent clients
+        # want -- reject even a completely idle backend. _grant removes granted
+        # tickets from q, so what remains here is exactly the wait queue.
         self._maybe_dispatch()
+        if not ticket.event.is_set() and sum(not t.abandoned for t in q) > limit:
+            q.remove(ticket)
+            if exclusive and not self._has_pending_exclusive():
+                self._draining = False
+                self._maybe_dispatch()
+            raise QueueFull(user)
         try:
-            await asyncio.wait_for(ticket.event.wait(), self.timeout)
+            await asyncio.wait_for(ticket.event.wait(),
+                                   self.timeout if timeout is None else timeout)
         except asyncio.TimeoutError:
             if ticket in self._active:
                 self.release(ticket)
@@ -214,13 +226,34 @@ class FairScheduler:
             raise
         return ticket
 
-    async def acquire(self, user: str, convo_key: str | None = None) -> _Ticket:
+    async def acquire(self, user: str, convo_key: str | None = None,
+                      max_queued: int | None = None,
+                      timeout: float | None = None) -> _Ticket:
         """Acquire capacity and return the exact opaque lease to release.
+
+        ``max_queued`` / ``timeout`` override the per-scheduler defaults for
+        this one call, letting the caller give a client class shallower
+        queueing than interactive users (see identity.AGENT_CLASS) without
+        every user needing its own scheduler.
 
         ``__swap__`` remains the reserved backend-swap user and acquires the
         scheduler exclusively, preserving the existing backend integration.
         """
-        return await self._acquire(user, convo_key, exclusive=user == "__swap__")
+        return await self._acquire(user, convo_key, exclusive=user == "__swap__",
+                                   max_queued=max_queued, timeout=timeout)
+
+    def ensure_weight(self, user: str, weight: float):
+        """Set a stride weight for `user` unless one is already configured.
+
+        Agent identities are derived at request time, so they can't be listed
+        in config; this registers the class default on first sight while
+        leaving any explicit config or /admin/weights override untouched.
+        """
+        self.weights.setdefault(user, weight)
+
+    def free_lanes(self) -> int:
+        """Lanes admittable right now — the capacity hint agent clients get."""
+        return max(0, self._capacity_now() - len(self._active))
 
     async def acquire_exclusive(self, user: str = "__swap__") -> _Ticket:
         """Drain active work, then grant one exclusive backend lease."""

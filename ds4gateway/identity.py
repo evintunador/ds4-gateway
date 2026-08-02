@@ -18,6 +18,28 @@ import time
 TS_LOGIN_HEADER = "Tailscale-User-Login"
 LOCAL_USER = "local"
 
+# Self-declared client class. A coding agent (Claude Code / Codex handing a
+# sub-task to the local model instead of to a paid one) sends
+# `X-DS4-Client: agent` and is scheduled as a separate, deliberately
+# worse-served identity: battery-gated even when local, near-zero queue depth,
+# low stride weight. The header needs no authentication because claiming it can
+# only DOWNGRADE your own service -- there is nothing to gain by lying, and a
+# remote agent honestly declaring itself is exactly what we want. No header at
+# all means interactive, i.e. today's behavior for every existing client.
+CLIENT_HEADER = "X-DS4-Client"
+AGENT_CLASS = "agent"
+INTERACTIVE_CLASS = "interactive"
+# Suffix gives agent traffic its own scheduler bucket and usage-log identity
+# while keeping it traceable to the human whose machine it runs on.
+AGENT_SUFFIX = "#agent"
+
+
+def client_class(request) -> str:
+    """Return the self-declared client class ('agent' or 'interactive')."""
+    if request.headers.get(CLIENT_HEADER, "").strip().lower() == AGENT_CLASS:
+        return AGENT_CLASS
+    return INTERACTIVE_CLASS
+
 _whois_cache: dict[str, tuple[float, str | None]] = {}
 _WHOIS_TTL_S = 300
 

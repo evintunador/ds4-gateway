@@ -1,11 +1,19 @@
 """The gateway HTTP server: gating, fairness, and streaming proxy to ds4-server.
 
 Request flow for /v1/*:
-  identify user -> manual-disable gate -> power gate (owner bypasses)
-  -> fair-scheduler turn -> proxy (streaming) to the active ds4-server.
+  identify user + client class -> manual-disable gate -> power gate (the
+  interactive owner bypasses; agent clients never do) -> fair-scheduler turn
+  -> proxy (streaming) to the active ds4-server.
 
 Admin API (/admin/*) is allowed for the owner's tailscale login, or for bare
 loopback connections (ds4ctl, local curl). Non-owner tailnet users are denied.
+
+Clients that declare `X-DS4-Client: agent` (see identity.py) are shed rather
+than queued whenever the local model can't serve them promptly, and every
+rejection tells the calling agent -- in the error body it will actually read --
+to fall back to its own cloud model instead of retrying. The gateway never
+proxies to a paid API itself: that would put API credentials inside a service
+tailnet users can reach, and the caller already has cloud access anyway.
 """
 
 import asyncio
@@ -21,7 +29,8 @@ from aiohttp import web
 
 from .admission import AdmissionPolicy
 from .backend import ModelManager
-from .identity import TS_LOGIN_HEADER, identify
+from .identity import (AGENT_CLASS, AGENT_SUFFIX, TS_LOGIN_HEADER,
+                       client_class, identify)
 from .metrics import INFERENCE_PATHS, UsageLog
 from .power import PowerMonitor, PowerState
 from .scheduler import FairScheduler, QueueFull, QueueTimeout
@@ -97,6 +106,19 @@ def _error(status: int, code: str, message: str, **extra) -> web.Response:
     return web.json_response(body, status=status)
 
 
+# Appended to every rejection sent to an agent client. This string is the
+# highest-compliance place in the whole system to put dispatch policy: it
+# arrives in the model's context at the exact moment it is deciding what to do
+# next, unlike a CLAUDE.md loaded tens of thousands of tokens earlier. Say
+# "don't retry" explicitly -- 429 conventionally invites one, and a retry loop
+# against a busy laptop is the failure mode this whole class exists to prevent.
+AGENT_FALLBACK_HINT = (
+    "The local model is not available for this request. Do NOT retry it and do "
+    "NOT wait for capacity: run this sub-task on your own (cloud) model "
+    "instead, exactly as you would have if the local model did not exist.")
+LANES_FREE_HEADER = "X-DS4-Lanes-Free"
+
+
 class Gateway:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -111,6 +133,13 @@ class Gateway:
         )
         self.model = ModelManager(cfg, run_dir)
         self.sched = _scheduler_from_config(cfg)
+        # [agent] policy for self-declared coding-agent clients. Defaults are
+        # chosen so that omitting the section entirely still yields sane
+        # shedding rather than accidentally treating agents as interactive.
+        self.agent_weight = cfg.get("agent", "weight", default=0.1)
+        self.agent_max_queued = cfg.get("agent", "max_queued", default=1)
+        self.agent_queue_timeout_s = cfg.get("agent", "queue_timeout_s", default=15)
+        self.agent_battery_gated = cfg.get("agent", "battery_gated", default=True)
         self.watchdog = Watchdog(
             self,
             interval_s=cfg.get("watchdog", "interval_s", default=30),
@@ -346,13 +375,26 @@ class Gateway:
                 pass
         login, source = await identify(request, body_user)
         is_owner = login == self.owner or source == "loopback"
+        is_agent = client_class(request) == AGENT_CLASS
+        # Agent traffic queues, is weighted, and is logged under its own
+        # identity so a fan-out from the owner's laptop can never crowd out the
+        # owner's own interactive session (or a tailnet user's).
+        sched_user = f"{login}{AGENT_SUFFIX}" if is_agent else login
+        if is_agent:
+            self.sched.ensure_weight(sched_user, self.agent_weight)
         is_inference = request.path in INFERENCE_PATHS and request.method == "POST"
 
         def rejected(status, code, message, **extra):
             if is_inference:
-                self.usage.record(user=login, path=request.path,
-                                  status=status, code=code)
-            return _error(status, code, message, **extra)
+                self.usage.record(user=sched_user, path=request.path,
+                                  status=status, code=code,
+                                  client=AGENT_CLASS if is_agent else None)
+            if is_agent:
+                message = f"{message} -- {AGENT_FALLBACK_HINT}"
+                extra["action"] = "fallback_to_your_own_model"
+            resp = _error(status, code, message, **extra)
+            resp.headers[LANES_FREE_HEADER] = str(self.sched.free_lanes())
+            return resp
 
         if self.model.disabled:
             extra = {}
@@ -360,7 +402,13 @@ class Gateway:
                 extra["resumes_at_epoch"] = self.model.disabled_until
             return rejected(503, "manually_disabled",
                             "the model server is manually disabled", **extra)
-        if not is_owner and not self.power.serving_allowed:
+        # The owner bypasses the power gate when driving the model directly,
+        # but NOT when a coding agent on the owner's own machine is dispatching
+        # background work: `identify` resolves every bare loopback caller to
+        # the owner, so without this an unattended 20-way fan-out would run the
+        # laptop flat on battery. This is the gap that motivated the class.
+        if (not is_owner or (is_agent and self.agent_battery_gated)) \
+                and not self.power.serving_allowed:
             p = self.power.effective()
             return rejected(
                 503, "battery_gated",
@@ -374,16 +422,19 @@ class Gateway:
 
         convo_key = _convo_key(parsed) if is_inference else None
         try:
-            lease = await self.sched.acquire(login, convo_key)
+            lease = await self.sched.acquire(
+                sched_user, convo_key,
+                max_queued=self.agent_max_queued if is_agent else None,
+                timeout=self.agent_queue_timeout_s if is_agent else None)
         except QueueFull:
             return rejected(429, "queue_full",
-                            f"user '{login}' already has the maximum number of queued requests")
+                            f"user '{sched_user}' already has the maximum number of queued requests")
         except QueueTimeout:
             return rejected(504, "queue_timeout", "request timed out waiting for a turn")
         wait_s = time.time() - arrived
         try:
-            return await self._forward(request, body, login, arrived, wait_s,
-                                       convo_key)
+            return await self._forward(request, body, sched_user, arrived,
+                                       wait_s, convo_key)
         finally:
             self.sched.release(lease)
 
@@ -417,6 +468,12 @@ class Gateway:
                 for k, v in upstream.headers.items():
                     if k.lower() not in _SKIP_RESP_HEADERS:
                         resp.headers[k] = v
+                # free capacity, piggybacked on work the caller was already
+                # doing: an agent wrapper can surface "N lanes free" without a
+                # second round trip, and nobody has to poll /admin/status to
+                # decide whether to dispatch (which would be check-then-act
+                # anyway -- the shed path above is the real control loop)
+                resp.headers[LANES_FREE_HEADER] = str(self.sched.free_lanes())
                 await resp.prepare(request)
                 async for chunk in upstream.content.iter_any():
                     if ttft is None:

@@ -63,6 +63,44 @@ swap the model to a fork build with `/v1/slots` before or right after
 deploying an admission-enabled gateway). Rollback levers: `enabled =
 false` restores static capacity; `capacity = 1` restores serial.
 
+## Local model as a coding-agent subagent
+
+Lets Claude Code / Codex hand small sub-tasks to this machine instead of
+spending API quota. Register once, globally — no per-repo config:
+
+```
+claude mcp add --scope user ds4 -- python3 ~/dev/ds4-gateway/tools/ds4_mcp.py
+```
+
+Two tools appear in every repo: `ds4_ask` (one-shot: summarize a log, extract
+facts, classify a list) and `ds4_explore` (a read-only Codex agent loop over a
+directory, answering "where is X defined"-type questions). Both send
+`X-DS4-Client: agent`, so they are battery-gated, weighted below every human,
+and shed rather than queued. See DESIGN.md "The agent client class".
+
+Nothing on the client needs to know this machine's capacity: agents dispatch
+blind, and whatever doesn't fit is rejected in milliseconds with instructions
+to fall back to their own model. A 20-way fan-out self-limits to whatever
+`[admission]` currently allows.
+
+Knobs live in `[agent]` in `config.toml`. To let agents run on battery too, set
+`battery_gated = false`. To stop agent dispatch entirely without touching
+anything else, set `max_queued = 0` and `weight` very low, or drop their weight
+live: `ds4ctl weights "<login>#agent" 0.01`.
+
+Watch it: agent traffic is logged under `<login>#agent` in `usage.jsonl`, so
+`ds4ctl usage` separates it from your own. Frequent `queue_full` for that
+identity is the design working, not an incident.
+
+Env overrides for the MCP server: `DS4_GATEWAY_URL` (default: probe 9001 then
+9002), `DS4_MODEL`, `DS4_TIMEOUT_S`, `DS4_CONTEXT_WINDOW`.
+
+`ds4_explore` needs the `codex` CLI on PATH. Codex >= 0.145 removed
+`wire_api = "chat"`, so the provider is configured with
+`wire_api = "responses"` against ds4-server's `/v1/responses`; if a future
+Codex release changes that again, `ds4_explore` fails at config load with a
+clear message and `ds4_ask` is unaffected.
+
 ## Onboarding a friend
 
 1. Send a tailnet invite; they install Tailscale and join.

@@ -50,6 +50,12 @@ queue_timeout_s = 30
 
 [scheduler.weights]
 "{OWNER}" = 4
+
+[agent]
+weight = 0.1
+max_queued = 0        # take a free lane or be shed immediately
+queue_timeout_s = 5
+battery_gated = true
 """
 
 PASS = 0
@@ -79,6 +85,20 @@ async def chat(s, headers, user_field=None, **kw):
     async with s.post(f"{GW}/v1/chat/completions", json=payload,
                       headers=headers, **kw) as r:
         return r.status, await r.json()
+
+
+def as_agent(login=None):
+    """A coding agent dispatching a sub-task.
+
+    With no login this is the realistic case: Claude Code / Codex running on
+    the owner's own laptop, reaching the gateway over loopback, which
+    `identify` resolves to the owner. That is precisely the path that used to
+    bypass the power gate.
+    """
+    h = {"X-DS4-Client": "agent"}
+    if login:
+        h.update(as_user(login))
+    return h
 
 
 async def admin(s, method, path, payload=None):
@@ -187,6 +207,55 @@ async def run_tests():
         check("residency learned from backend slot header",
               st == 200 and body["scheduler"].get("resident_slots"),
               body.get("scheduler"))
+
+        print("== agent client class ==")
+        await admin(s, "POST", "/admin/power_override",
+                    {"on_ac": True, "percent": 100})
+        async with s.post(f"{GW}/v1/chat/completions", headers=as_agent(),
+                          json={"model": "x", "messages": [
+                              {"role": "user", "content": "hi"}]}) as r:
+            check("agent served on AC", r.status == 200, r.status)
+            check("capacity hint on success",
+                  r.headers.get("X-DS4-Lanes-Free", "").isdigit(),
+                  dict(r.headers))
+
+        # The gap this class exists to close: a local agent identifies as the
+        # owner (loopback), so before the class it inherited the owner's power
+        # bypass and would happily run a fan-out flat on battery.
+        await admin(s, "POST", "/admin/power_override",
+                    {"on_ac": False, "percent": 50})
+        st, body = await chat(s, as_agent())
+        check("local agent battery-gated despite being owner",
+              st == 503 and body["error"]["code"] == "battery_gated", (st, body))
+        check("rejection tells the agent to fall back",
+              body["error"].get("action") == "fallback_to_your_own_model"
+              and "Do NOT retry" in body["error"]["message"], body)
+        st, _ = await chat(s, {})
+        check("owner's own interactive request still bypasses on battery",
+              st == 200, st)
+        await admin(s, "POST", "/admin/power_override",
+                    {"on_ac": True, "percent": 100})
+
+        # A 20-way fan-out must self-limit without the agent knowing anything
+        # about this machine: whatever doesn't fit is shed in milliseconds.
+        burst = await asyncio.gather(*[chat(s, as_agent()) for _ in range(8)])
+        shed = [b for st, b in burst if st == 429]
+        check("agent fan-out sheds instead of queueing",
+              len(shed) >= 1 and any(st == 200 for st, _ in burst),
+              [st for st, _ in burst])
+        check("every shed response carries fallback instructions",
+              shed and all(b["error"].get("action") == "fallback_to_your_own_model"
+                           for b in shed), shed[:1])
+
+        st, body = await admin(s, "GET", "/admin/status")
+        with open(body["usage_log"]) as f:
+            agent_events = [json.loads(line) for line in f]
+        check("agent traffic logged under its own identity",
+              any(e.get("user", "").endswith("#agent") for e in agent_events),
+              sorted({e.get("user") for e in agent_events}))
+        check("agent identity never collides with the human's",
+              not any(e.get("user") == "local" and e.get("client") == "agent"
+                      for e in agent_events))
 
         print("== usage metrics ==")
         st, body = await admin(s, "GET", "/admin/status")

@@ -31,7 +31,14 @@ Non-obvious invariants (each has broken something at least once):
 - `ds4ctl` runs on system Python 3.9: stdlib only, `from __future__ import
   annotations` required.
 - Deploys archive committed HEAD only — commit before `ds4ctl deploy`.
+- `X-DS4-Client: agent` callers are battery-gated DESPITE resolving to the
+  owner over loopback, and are shed rather than queued. Don't "fix" either as
+  an inconsistency — see DESIGN.md "The agent client class". The fallback text
+  in rejection bodies is read by models, not humans; keep it imperative.
+- `tools/ds4_mcp.py` is launched by MCP clients outside the uv env: stdlib
+  only, same 3.9 rule as `ds4ctl`.
 
 Testing without touching the 81GB model: `tests/test_e2e.py` (mock),
-`tests/test_lifecycle.py` (fake ds4-server incl. swaps/watchdog). Pipe test
-output to a file — spawned gateways inherit stdout and can hang a pipe.
+`tests/test_lifecycle.py` (fake ds4-server incl. swaps/watchdog),
+`tests/test_mcp.py` (MCP server over real stdio). Pipe test output to a file —
+spawned gateways inherit stdout and can hang a pipe.

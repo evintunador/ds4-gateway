@@ -49,11 +49,11 @@ architectural changes.
 
 ## Gate semantics (deliberate asymmetry)
 
-| Condition | Non-owner | Owner | Model in RAM? |
-|---|---|---|---|
-| AC + battery >= 80% | served | served | yes |
-| On battery / < 80% | 503 `battery_gated` | served | **yes — never unloaded by the power gate** |
-| `ds4ctl off` | 503 `manually_disabled` | 503 too | **no — process stopped, ~81GB freed** |
+| Condition | Non-owner | Owner (interactive) | Owner's coding agent | Model in RAM? |
+|---|---|---|---|---|
+| AC + battery >= 80% | served | served | served | yes |
+| On battery / < 80% | 503 `battery_gated` | served | 503 `battery_gated` | **yes — never unloaded by the power gate** |
+| `ds4ctl off` | 503 `manually_disabled` | 503 too | 503 too | **no — process stopped, ~81GB freed** |
 
 The power gate exists to stop *other people* draining the owner's battery;
 the owner still wants the model available off-charger, so it stays loaded.
@@ -61,6 +61,58 @@ Manual disable exists to reclaim RAM/GPU (gaming), so it fully stops the
 process — for everyone. Disable state (including the `off --for 2h` resume
 deadline) persists in `state.json` so a gateway restart mid-disable does not
 surprise-reload the model.
+
+### The agent client class (`X-DS4-Client: agent`)
+
+Coding agents (Claude Code, Codex) dispatch sub-tasks here instead of spending
+paid API quota. They declare themselves with `X-DS4-Client: agent` and are
+scheduled as `<login>#agent` — a separate identity from the same human's
+interactive traffic, with its own stride weight (0.1), queue depth (1), and
+timeout (15s). See `[agent]` in `config.toml`.
+
+Three decisions worth recording, because each has a tempting wrong answer:
+
+**Agents are battery-gated even though they are the owner.** `identify()`
+resolves every bare loopback caller to the owner, so an agent running on the
+owner's own laptop inherited the owner's power-gate bypass. That made the
+existing gate useless against exactly the traffic most likely to abuse it: a
+20-way unattended fan-out at 3am on battery. The class splits "owner driving
+the model" from "owner's machine running background work"; only the former
+bypasses.
+
+**Agents are shed, never told to check first.** The obvious design is an
+endpoint agents poll before dispatching. It's wrong: check-then-act is racy,
+costs a round trip per fan-out, and asks a language model to reason about lane
+budgets it shouldn't know about. Instead agents fire blind and the gateway
+rejects instantly when it can't serve, so a 20-way fan-out self-limits to
+whatever `[admission]` currently allows and the rest fall back in
+milliseconds — with no client-side knowledge of this machine. `max_queued = 0`
+means "take a free lane or fail now" (the scheduler dispatches before applying
+the depth limit, so a limit of 0 still serves an idle backend).
+
+**The gateway never falls back to a paid API on the caller's behalf.** It would
+put API credentials inside a service tailnet users can reach, turning every
+future auth bug into a credit-theft bug; it would require translating between
+Anthropic and OpenAI wire formats; and it would hide paid spend from the
+agent's own transcript while conflating it with free local tokens in
+`usage.jsonl`. The caller already has cloud access, so falling back on the
+client side is free. The gateway's job is to say no clearly.
+
+That "clearly" is load-bearing. Every rejection served to an agent has
+`AGENT_FALLBACK_HINT` appended to the error message and
+`action: "fallback_to_your_own_model"` in the body. A model-facing error string
+is the highest-compliance place in the system to put dispatch policy: it lands
+in the model's context at the moment of the decision, unlike a `CLAUDE.md` read
+tens of thousands of tokens earlier. It says "do NOT retry" explicitly because
+429 conventionally invites one.
+
+Successful responses carry `X-DS4-Lanes-Free`, so a client can surface capacity
+without a second request. It is a hint for humans reading logs, not a signal
+anything is expected to gate on.
+
+Note the header is unauthenticated on purpose: claiming it can only *downgrade*
+your own service, so there is nothing to gain by lying, and a remote agent
+honestly declaring itself is the behavior we want.
 
 ## Deployment policy (owner's explicit requirements)
 
@@ -760,3 +812,8 @@ chunk counts and flagged `estimated`.
 (owner turned it off; `resumes_at_epoch` present if a timer is set),
 `503 model_loading`, `503 model_stopped`, `429 queue_full` (per-user cap),
 `504 queue_timeout`, `502 upstream_error`.
+
+Clients sending `X-DS4-Client: agent` get the same codes, plus
+`action: "fallback_to_your_own_model"` and an appended instruction to run the
+sub-task on their own model rather than retrying. Agents see `queue_full` far
+more often than humans do, by design — that is the shed path, not an incident.
