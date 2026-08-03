@@ -495,6 +495,19 @@ class Gateway:
                                   code="upstream_error",
                                   latency_s=round(time.time() - arrived, 3))
             return _error(502, "upstream_error", f"ds4-server request failed: {e}")
+        except (asyncio.CancelledError, ConnectionResetError):
+            # A caller that gives up mid-flight (agent timeout, closed terminal)
+            # surfaces as task cancellation or a reset on the write side, neither
+            # of which is an aiohttp.ClientError -- so before this, those requests
+            # finished with no usage row at all. That is the blind spot: the hangs
+            # most likely to be reported as "the gateway went down" were precisely
+            # the ones leaving no trace in usage.jsonl. Upstream failures still
+            # land in the ClientError branch above, which is matched first.
+            if is_inference:
+                self.usage.record(user=login, path=request.path, status=499,
+                                  code="client_disconnected",
+                                  latency_s=round(time.time() - arrived, 3))
+            raise
 
     def _record_usage(self, path, login, status, arrived, wait_s, ttft,
                       is_sse, buf, sse_chunks):

@@ -11,7 +11,11 @@ state_dir = "~/.local/state/ds4-gateway"
 login = "evintunador@github"   # tailscale login; always bypasses the power gate
 
 [power]
-min_battery_percent = 80
+# Keep this strictly below the laptop's charge ceiling. macOS is set to stop
+# charging at 80%, so the battery legitimately sits at exactly 80 and drifts to
+# 79 while on AC; with this at 80 the gate (`on_ac and percent >= min`) flapped
+# and refused agent traffic at random while interactive traffic kept working.
+min_battery_percent = 75
 poll_interval_s = 10
 
 [model]
