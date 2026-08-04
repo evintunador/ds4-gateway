@@ -19,8 +19,19 @@ min_battery_percent = 75
 poll_interval_s = 10
 
 [model]
-# multi-session fork (branch multi-session): pristine upstream is ~/dev/ds4
-ds4_dir = "/Users/evintunador/dev/ds4_custom"
+# DSPARK SERVING MODE (2026-08-04): upstream engine at b7e9f00 (worktree of the
+# ds4_custom repo, branch dspark-serve) with the DeepSeek-released DSpark
+# drafter. Speculation requires classic (non-batched) mode, so this trades the
+# fork's 4 resident lanes for ~+28% single-stream decode (ABBA-measured on
+# battery, code prompts; prose gains less). Interleaved conversations fall back
+# to disk-KV restores instead of resident slots. Revert = restore the
+# "MULTI-LANE MODE" ds4_dir + args below and swap-model again.
+# NOTE: DSpark engages only for temperature<=0 requests (tools/ds4_mcp.py now
+# sends temperature 0); sampled traffic decodes normally.
+ds4_dir = "/Users/evintunador/dev/ds4-dspark"
+# MULTI-LANE MODE (previous): multi-session fork, 4 batched lanes, no
+# speculation. Pristine upstream is ~/dev/ds4.
+#ds4_dir = "/Users/evintunador/dev/ds4_custom"
 server_bin = "./ds4-server"
 model_file = "ds4flash.gguf"
 host = "127.0.0.1"
@@ -51,6 +62,21 @@ args = [
     # a matching [watchdog] model_footprint_mb increase. See docs/DESIGN.md
     # Phase 2.
     "--metal", "--ctx", "262144",
+    # DSpark speculative decoding (DSPARK SERVING MODE): the support GGUF is
+    # the DeepSeek-released drafter for the 0731 checkpoint (3 stages, block 5,
+    # ~5.6GB mmap'd weights). Confidence 0.6 beat the 0.7 default in the
+    # 2026-08-04 mirrored sweep (18.3 vs 17.6 t/s on battery; baseline 14.2).
+    # Upstream ds4-server has no --sessions/--batched-session here on purpose:
+    # classic mode = 1 resident slot, which is what permits speculation, and
+    # [admission] deterministically drops to 1 lane because upstream has no
+    # /v1/slots endpoint (404 -> allowed=1). Watchdog: DSpark runtime state
+    # adds ~1GB dirty on top of the singleton baseline; the 20400MB budget is
+    # nowhere near threatened with one slot at 256k (~5675+2056+state).
+    "--mtp", "/Users/evintunador/dev/ds4-gguf-0731/DeepSeek-V4-Flash-DSpark-support.gguf",
+    "--dspark", "--dspark-confidence", "0.6",
+    # MULTI-LANE MODE (previous) -- restore these two lines with the
+    # multi-session ds4_dir above, and delete the --mtp/--dspark lines, to go
+    # back to 4 batched lanes:
     # live KV session slots: interleaved conversations keep their KV resident
     # instead of round-tripping through the disk cache. MUST equal scheduler
     # capacity. Footprint is bounded by DISTINCT slots ever touched, not by
@@ -60,7 +86,7 @@ args = [
     # Measured 2026-08-03 (0731 weights): base cost for the process plus 4
     # created-but-shallow slots is ~5675MB dirty; see the ctx note above for
     # how that scales to the worst case.
-    "--sessions", "4",
+    #"--sessions", "4",
     # disk KV checkpoints: evicted conversation prefixes restore from SSD
     # instead of re-prefilling. NOTE: conversation-derived state on disk —
     # purge by deleting the kv-* dirs (see docs/OPERATIONS.md).
