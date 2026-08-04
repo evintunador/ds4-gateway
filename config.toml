@@ -64,8 +64,11 @@ args = [
     "--metal", "--ctx", "262144",
     # DSpark speculative decoding (DSPARK SERVING MODE): the support GGUF is
     # the DeepSeek-released drafter for the 0731 checkpoint (3 stages, block 5,
-    # ~5.6GB mmap'd weights). Confidence 0.6 beat the 0.7 default in the
-    # 2026-08-04 mirrored sweep (18.3 vs 17.6 t/s on battery; baseline 14.2).
+    # ~5.6GB mmap'd weights). Confidence 0.6 beat the 0.7 default in a mirrored
+    # sweep. Definitive AC/power-100 server numbers (2026-08-04, ABBA, b=1):
+    # nothink code-gen 36.7 -> 40.9 t/s short (+12%), 24.4 -> 28.1 at 16k depth
+    # (+15%); default thinking traffic +4%/+10%. At --power 20 the win is 2.6x
+    # (5.8 -> 14.9 t/s, CLI) -- speculation stretches the duty-cycle budget.
     # Upstream ds4-server has no --sessions/--batched-session here on purpose:
     # classic mode = 1 resident slot, which is what permits speculation, and
     # [admission] deterministically drops to 1 lane because upstream has no
