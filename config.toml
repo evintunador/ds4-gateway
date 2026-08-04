@@ -27,23 +27,39 @@ host = "127.0.0.1"
 port = 8001          # red = 8001, yellow = 8002
 alt_port = 8002
 args = [
-    # Context cap. Per-session COMPRESSED KV grows lazily with actual
+    # Context cap, PER SLOT. Per-session COMPRESSED KV grows lazily with actual
     # conversation length (comp-KV lazy-grow: fork a06f232 CPU + b1c8fc1
     # GPU/Metal), and the prefill graph scratch (batch_* work tensors + bulk
-    # indexer scores) is process-SHARED, not per-slot (fork 1345d90). Measured
-    # 2026-07-21 at 512k/4: 4 slots touched by SMALL requests = 6156MB dirty
-    # (was 17GB before 1345d90; ~74GB at 1M/6 before the lazy-grow fixes).
-    # ctx still bounds the per-slot WORST case via comp-KV depth (~7.5GB per
-    # fully-extended 512k slot, CPU+GPU), so ctx x sessions x depth is what
-    # the watchdog budget below must absorb. See docs/DESIGN.md Phase 2.
-    "--metal", "--ctx", "524288",
+    # indexer scores) is process-SHARED, not per-slot (fork 1345d90). So ctx
+    # costs nothing at idle -- it sets the per-slot WORST CASE, and
+    # ctx x sessions x depth is what the watchdog budget below must absorb.
+    #
+    # Re-measured 2026-08-03 on the 0731 weights, read straight off the
+    # engine's GET /v1/slots (comp_cap_bytes), superseding the 2026-07-21
+    # numbers that were taken on the previous weights:
+    #   comp_cap  = 4112MB per slot at 512k  ->  8.23 KB/token, linear in ctx
+    #   base cost = ~5675MB (dirty total 6499MB minus 4 x 206MB live comp KV)
+    # Worst case = base + sessions x comp_cap:
+    #   512k -> 5675 + 4x4112 = 22123MB   OVER the 20400MB admission budget
+    #   384k -> 5675 + 4x3084 = 18011MB   fits, but only ~2 lanes at full depth
+    #   256k -> 5675 + 4x2056 = 13899MB   fits with room for all 4 lanes
+    # 512k was therefore self-throttling: as conversations deepened, admission
+    # correctly shrank to 1/4 lanes (observed 2026-08-02 at 17975MB). Dropped to
+    # 256k on 2026-08-03 because nothing was using the depth -- live slots sat
+    # at 85/676/712/7807 tokens, three orders of magnitude below the cap -- so
+    # the headroom bought nothing and cost concurrency. Raise it back only with
+    # a matching [watchdog] model_footprint_mb increase. See docs/DESIGN.md
+    # Phase 2.
+    "--metal", "--ctx", "262144",
     # live KV session slots: interleaved conversations keep their KV resident
     # instead of round-tripping through the disk cache. MUST equal scheduler
     # capacity. Footprint is bounded by DISTINCT slots ever touched, not by
-    # concurrency. Per-slot fixed cost (raw cache + comp seeds + state) is
-    # ~508MB measured at 512k — the shared prefill pool (~4.2GB once per
-    # process) is sized by prefill_cap and does NOT scale with ctx or slots;
-    # comp KV grows only with THAT slot's actual conversation depth.
+    # concurrency. The shared prefill pool is sized by prefill_cap and does
+    # NOT scale with ctx or slots; comp KV grows only with THAT slot's actual
+    # conversation depth, up to the per-slot comp_cap set by ctx above.
+    # Measured 2026-08-03 (0731 weights): base cost for the process plus 4
+    # created-but-shallow slots is ~5675MB dirty; see the ctx note above for
+    # how that scales to the worst case.
     "--sessions", "4",
     # disk KV checkpoints: evicted conversation prefixes restore from SSD
     # instead of re-prefilling. NOTE: conversation-derived state on disk —
@@ -64,12 +80,14 @@ sticky_extra_turns = 2      # consecutive turns a user may take while others wai
 affinity_extra_turns = 2    # consecutive turns a resident-slot conversation may jump the pass order (0 disables)
 max_queued_per_user = 4
 queue_timeout_s = 600
-# Concurrent decode lanes (continuous batching). 4 slots at --ctx 524288 on the
+# Concurrent decode lanes (continuous batching). 4 slots at --ctx 262144 on the
 # lazy-grow + shared-prefill-pool engine (a06f232 + b1c8fc1 + 1345d90): comp
 # footprint tracks conversation length, and the big prefill scratch is shared
 # across slots (eager full-ctx provisioning is what tripped the 2026-07-19
-# watchdog canary at 6 lanes / 1M). Measured 2026-07-21: 6156MB dirty for 4
-# slots touched by small requests (~508MB marginal per slot). MUST match
+# watchdog canary at 6 lanes / 1M). At 256k the fully-extended worst case is
+# ~13899MB (see the ctx note in [model] args), which leaves enough headroom
+# for all 4 lanes to stay admitted at any conversation depth -- at 512k it did
+# not, and admission correctly throttled to 1. MUST match
 # --sessions above. This is now a CEILING, not a fixed value: with
 # [admission] enabled, the actual admitted lane count is the dynamic
 # policy's output, clamped to at most this many. Set 1 to restore serial
@@ -121,8 +139,9 @@ poll_interval_s = 5
 # allowed lanes over a session's lifetime -- this is the mechanism, not a bug.
 budget_fraction = 0.85
 # Reserve assumed for a slot the engine hasn't created yet (no comp_alloc_bytes
-# to measure growth from). Roughly the measured ~508MB/slot marginal cost at
-# 512k plus margin.
+# to measure growth from). Below lane_reserve_min_mb, so in practice the floor
+# is what binds for uncreated slots; kept as a separate knob for the case where
+# the floor is lowered.
 slot_seed_mb = 600
 # Floor under every per-slot reserve, created or not -- protects against a
 # tiny geometric-growth step looking cheaper than it will actually be.
