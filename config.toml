@@ -77,6 +77,12 @@ args = [
     # nowhere near threatened with one slot at 256k (~5675+2056+state).
     "--mtp", "/Users/evintunador/dev/ds4-gguf-0731/DeepSeek-V4-Flash-DSpark-support.gguf",
     "--dspark", "--dspark-confidence", "0.6",
+    # Exact speculative sampling (engine branch dspark-serve, 2026-08-05):
+    # extends speculation to temperature>0 requests. Output is bitwise
+    # identical to plain sampling per seed (validated over 150 seeds), so
+    # this is a pure speedup (+22% at temp 0.7 on battery). Remove this
+    # line to confine speculation to greedy requests again.
+    "--dspark-sampling",
     # MULTI-LANE MODE (previous) -- restore these two lines with the
     # multi-session ds4_dir above, and delete the --mtp/--dspark lines, to go
     # back to 4 batched lanes:

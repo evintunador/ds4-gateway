@@ -150,6 +150,15 @@ Switching modes = edit `config.toml` as commented, then
 Engine-side acceptance telemetry: run the backend with `DS4_DSPARK_STATS=1`
 and read `DSpark stats ... accept_rate=` lines from the model log.
 
+Engine branch `dspark-serve` extensions on top of upstream b7e9f00:
+`GET /v1/slots` admission telemetry (classic-mode flavor: batching false,
+lane_cap 1, per-slot depth + comp-KV bytes + live footprint — the gateway's
+admission panel shows real numbers again instead of the 404 fallback), and
+`--dspark-sampling` (exact speculative sampling for temperature>0 requests;
+per-seed bitwise identical to plain sampling, validated over 150 seeds —
+pure speedup). Kill switch for all speculation: env `DS4_MTP_SPEC_DISABLE`
+on the backend, or remove the flags and swap.
+
 ## Usage, weights, benchmarks (stage 3.5)
 
 ```sh
