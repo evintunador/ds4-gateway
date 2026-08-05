@@ -43,7 +43,8 @@ server_bin = "{HERE}/fake-ds4-server"
 model_file = "fake.gguf"
 port = {M_RED}
 alt_port = {M_YEL}
-args = ["--mtp", "fake-support.gguf", "--dspark", "--dspark-confidence", "0.6"]
+args = ["--mtp", "fake-support.gguf", "--dspark", "--dspark-confidence", "0.6",
+        "--dspark-sampling"]
 managed = true
 autostart = true
 health_timeout_s = 30
@@ -152,7 +153,9 @@ async def run_tests(cfg_path, state_dir, procs):
         check("phase-1 stopgap dropped speculation flags (--mtp incompatible "
               "with --ssd-streaming)",
               yellow_args is not None and "--mtp" not in yellow_args and
-              "--dspark" not in yellow_args and "--dspark-confidence" not in yellow_args,
+              "--dspark" not in yellow_args and
+              "--dspark-confidence" not in yellow_args and
+              "--dspark-sampling" not in yellow_args,
               yellow_args)
         check("resident instance keeps speculation flags",
               "--mtp" in models["fake_args"] and "--dspark" in models["fake_args"],
