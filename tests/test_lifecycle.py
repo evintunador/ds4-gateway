@@ -43,7 +43,7 @@ server_bin = "{HERE}/fake-ds4-server"
 model_file = "fake.gguf"
 port = {M_RED}
 alt_port = {M_YEL}
-args = []
+args = ["--mtp", "fake-support.gguf", "--dspark", "--dspark-confidence", "0.6"]
 managed = true
 autostart = true
 health_timeout_s = 30
@@ -120,8 +120,15 @@ async def run_tests(cfg_path, state_dir, procs):
         async with s.post(f"http://127.0.0.1:{GW1}/admin/model_swap") as r:
             check("swap accepted", r.status == 200, r.status)
         deadline = time.time() + 60
+        yellow_args = None
         while time.time() < deadline:
             st = await status(s)
+            if yellow_args is None and st["backend"]["port"] == M_YEL:
+                try:
+                    async with s.get(f"http://127.0.0.1:{GW1}/v1/models") as r:
+                        yellow_args = (await r.json())["fake_args"]
+                except Exception:
+                    pass
             if st["backend"]["swap_state"] is None:
                 break
             await asyncio.sleep(0.5)
@@ -142,6 +149,14 @@ async def run_tests(cfg_path, state_dir, procs):
             models = await r.json()
         check("final instance is resident (no --ssd-streaming)",
               models["streaming_mode"] is False, models)
+        check("phase-1 stopgap dropped speculation flags (--mtp incompatible "
+              "with --ssd-streaming)",
+              yellow_args is not None and "--mtp" not in yellow_args and
+              "--dspark" not in yellow_args and "--dspark-confidence" not in yellow_args,
+              yellow_args)
+        check("resident instance keeps speculation flags",
+              "--mtp" in models["fake_args"] and "--dspark" in models["fake_args"],
+              models["fake_args"])
 
         print("== blue/green handoff ==")
         pid_before = st["backend"]["pid"]
