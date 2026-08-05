@@ -167,14 +167,36 @@ class ModelManager:
         self._resume_task: asyncio.Task | None = None
         self.active = self._make(cfg, cfg.get("model", "port", default=8001))
 
-    def _make(self, cfg, port: int, extra_args: list[str] | None = None) -> ModelProcess:
+    # Flags selecting speculative decoding. The phase-1 swap stopgap runs with
+    # --ssd-streaming, which the engine rejects in combination with --mtp; the
+    # stopgap only bridges a swap, so speculation is dropped there.
+    _SPEC_FLAGS_VALUED = ("--mtp", "--dspark-confidence")
+    _SPEC_FLAGS_BARE = ("--dspark", "--dspark-strict")
+
+    @classmethod
+    def _strip_spec_args(cls, args: list[str]) -> list[str]:
+        out, skip = [], False
+        for a in args:
+            if skip:
+                skip = False
+            elif a in cls._SPEC_FLAGS_VALUED:
+                skip = True
+            elif a not in cls._SPEC_FLAGS_BARE:
+                out.append(a)
+        return out
+
+    def _make(self, cfg, port: int, extra_args: list[str] | None = None,
+              strip_spec: bool = False) -> ModelProcess:
+        args = cfg.get("model", "args", default=[])
+        if strip_spec:
+            args = self._strip_spec_args(args)
         return ModelProcess(
             ds4_dir=cfg.get("model", "ds4_dir"),
             server_bin=cfg.get("model", "server_bin", default="./ds4-server"),
             model_file=cfg.get("model", "model_file", default="ds4flash.gguf"),
             host=cfg.get("model", "host", default="127.0.0.1"),
             port=port,
-            args=cfg.get("model", "args", default=[]) + (extra_args or []),
+            args=args + (extra_args or []),
             health_timeout_s=cfg.get("model", "health_timeout_s", default=1800),
             log_file=str(cfg.resolve_path(cfg.get("model", "log_file",
                                                   default="logs/ds4-server.log"))),
@@ -307,7 +329,8 @@ class ModelManager:
         other = self._alt_port(old.port)
         try:
             self.swap_state = f"phase1: starting streaming instance on :{other}"
-            yellow = self._make(cfg, other, extra_args=streaming_args)
+            yellow = self._make(cfg, other, extra_args=streaming_args,
+                                strip_spec=True)
             await yellow.start()
             self.swap_state = f"phase1: flipping traffic to :{other}"
             swap_lease = await sched.acquire("__swap__")
