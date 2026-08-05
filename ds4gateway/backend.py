@@ -171,7 +171,7 @@ class ModelManager:
     # --ssd-streaming, which the engine rejects in combination with --mtp; the
     # stopgap only bridges a swap, so speculation is dropped there.
     _SPEC_FLAGS_VALUED = ("--mtp", "--dspark-confidence")
-    _SPEC_FLAGS_BARE = ("--dspark", "--dspark-strict")
+    _SPEC_FLAGS_BARE = ("--dspark", "--dspark-strict", "--dspark-sampling")
 
     @classmethod
     def _strip_spec_args(cls, args: list[str]) -> list[str]:
