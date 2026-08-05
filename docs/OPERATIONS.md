@@ -125,6 +125,31 @@ Release layout under `~/dev/ds4-gateway-deploy/`: `releases/<ts>-<sha>/`
 `current` -> what the LaunchDaemon will boot (moves ONLY on promote).
 A deploy that fails health checks leaves the old gateway untouched.
 
+## DSpark speculative decoding mode
+
+`config.toml [model]` selects between two engine modes (see the comments
+there for the mechanics and the revert path):
+
+- **DSpark mode** (2026-08-04): upstream engine (`~/dev/ds4-dspark`, branch
+  `dspark-serve` of the ds4_custom repo at upstream b7e9f00) plus the
+  DeepSeek-released DSpark drafter
+  (`~/dev/ds4-gguf-0731/DeepSeek-V4-Flash-DSpark-support.gguf`, 5.6GB).
+  Single resident slot, no lane batching, no `/v1/slots` (admission
+  deterministically allows 1 lane). Speculation engages only on
+  `temperature<=0` requests; `tools/ds4_mcp.py` sends temperature 0.
+  Measured (AC, power 100, ABBA, b=1): +12% short / +15% at 16k depth on
+  nothink code-gen; +4%/+10% on default thinking traffic; 2.6x at --power 20.
+  Under 4 concurrent streams DSpark serializes: aggregate is ~9% behind
+  multi-lane batching at short ctx, ~8% AHEAD at 16k depth (MoE routing
+  defeats batching's weight-read amortization there).
+- **Multi-lane mode**: the `ds4_custom` multi-session fork -- 4 batched
+  lanes, dynamic admission via `/v1/slots`, no speculation.
+
+Switching modes = edit `config.toml` as commented, then
+`bin/ds4ctl swap-model` (do it on AC: it holds two 81GB mmaps briefly).
+Engine-side acceptance telemetry: run the backend with `DS4_DSPARK_STATS=1`
+and read `DSpark stats ... accept_rate=` lines from the model log.
+
 ## Usage, weights, benchmarks (stage 3.5)
 
 ```sh

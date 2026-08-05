@@ -126,7 +126,11 @@ def _base_url() -> str:
 
 def _post_chat(messages, max_tokens, timeout_s):
     """POST to the gateway. Returns (text, error_message)."""
-    payload = {"model": DEFAULT_MODEL, "messages": messages, "stream": False}
+    payload = {"model": DEFAULT_MODEL, "messages": messages, "stream": False,
+               # greedy on purpose: DSpark speculative decoding only engages
+               # for temperature<=0 requests, and deterministic output is the
+               # right default for repo-exploration/summarization sub-tasks
+               "temperature": 0}
     if max_tokens:
         payload["max_tokens"] = int(max_tokens)
     req = urllib.request.Request(
