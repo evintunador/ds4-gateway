@@ -28,10 +28,10 @@ poll_interval_s = 10
 # "MULTI-LANE MODE" ds4_dir + args below and swap-model again.
 # NOTE: DSpark engages only for temperature<=0 requests (tools/ds4_mcp.py now
 # sends temperature 0); sampled traffic decodes normally.
-ds4_dir = "/Users/evintunador/dev/ds4-dspark"
+ds4_dir = "/Users/evintunador/repos/evintunador/ds4-dspark"
 # MULTI-LANE MODE (previous): multi-session fork, 4 batched lanes, no
-# speculation. Pristine upstream is ~/dev/ds4.
-#ds4_dir = "/Users/evintunador/dev/ds4_custom"
+# speculation. Pristine upstream is ~/repos/antirez/ds4.
+#ds4_dir = "/Users/evintunador/repos/evintunador/ds4_custom"
 server_bin = "./ds4-server"
 model_file = "ds4flash.gguf"
 host = "127.0.0.1"
@@ -75,7 +75,7 @@ args = [
     # /v1/slots endpoint (404 -> allowed=1). Watchdog: DSpark runtime state
     # adds ~1GB dirty on top of the singleton baseline; the 20400MB budget is
     # nowhere near threatened with one slot at 256k (~5675+2056+state).
-    "--mtp", "/Users/evintunador/dev/ds4-gguf-0731/DeepSeek-V4-Flash-DSpark-support.gguf",
+    "--mtp", "/Users/evintunador/models/ds4-gguf-0731/DeepSeek-V4-Flash-DSpark-support.gguf",
     "--dspark", "--dspark-confidence", "0.6",
     # Exact speculative sampling (engine branch dspark-serve, 2026-08-05):
     # extends speculation to temperature>0 requests. Output is bitwise
@@ -183,7 +183,7 @@ slot_seed_mb = 600
 lane_reserve_min_mb = 1024
 
 [deploy]
-root = "~/dev/ds4-gateway-deploy"   # releases/, live and current symlinks
+root = "~/srv/ds4-gateway-deploy"   # releases/, live and current symlinks
 
 [metrics]
 enabled = true   # content-free usage log (tokens/timings only) in state_dir/usage.jsonl

@@ -11,7 +11,7 @@ auto-installed) is deliberate; do not "fix" it.
 
 Non-obvious invariants (each has broken something at least once):
 
-- Never modify `~/dev/ds4` — pristine upstream engine; forks go elsewhere.
+- Never modify `~/repos/antirez/ds4` — pristine upstream engine; forks go elsewhere.
 - ds4-server must SURVIVE gateway replacement: spawned `start_new_session`
   with per-port pidfiles in the shared state dir; new gateways ADOPT before
   spawning. Don't make it a plain child process again.

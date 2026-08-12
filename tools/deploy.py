@@ -62,7 +62,7 @@ def main():
     args = ap.parse_args()
 
     cfg = tomllib.loads((REPO / "config.toml").read_text())
-    deploy_root = Path(cfg.get("deploy", {}).get("root", "~/dev/ds4-gateway-deploy")).expanduser()
+    deploy_root = Path(cfg.get("deploy", {}).get("root", "~/srv/ds4-gateway-deploy")).expanduser()
     ports = {cfg["gateway"]["port"]: "blue", cfg["gateway"]["alt_port"]: "green"}
 
     if args.promote:

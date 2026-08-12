@@ -169,7 +169,7 @@ honestly declaring itself is the behavior we want.
 - Decided 2026-07-17: the exo/MLX path is REJECTED — ds4's model-specific
   aggressive quant (81GB GGUF) is the only thing that fits Flash in 128GB
   (MLX 8-bit is 155GB; 2bit-DQ unvalidated). v2 is a ds4 fork at
-  `~/dev/ds4_custom` (`~/dev/ds4` stays pristine), two phases:
+  `~/repos/evintunador/ds4_custom` (`~/repos/antirez/ds4` stays pristine), two phases:
   - **Phase 1 (now): multiple in-RAM KV sessions**, serial decode kept.
     A pool of live `ds4_session` slots (each owns its own Metal graph/KV;
     engine already supports this) selected by prefix match; LRU slot spills
@@ -183,7 +183,7 @@ honestly declaring itself is the behavior we want.
     B=1..8 across data shuffles — numeric-tolerance parity only with the
     owner's explicit per-case approval.
   - **Phase 2 CPU groundwork SHIPPED 2026-07-18** on fork branch
-    `continuous-batching` (worktree `~/dev/ds4_custom-batching`; live
+    `continuous-batching` (worktree `~/repos/evintunador/ds4_custom-batching`; live
     service untouched, nothing merged or deployed). The harness above now
     exists: `ds4_batch_decode.inc` decomposes CPU decode into a 15-stage
     lane-batched driver mirroring the production layer code call-for-call;

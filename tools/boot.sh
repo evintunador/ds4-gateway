@@ -1,7 +1,7 @@
 #!/bin/sh
 # Boot entry for the ds4-gateway LaunchDaemon.
 #
-# The daemon points at ~/dev/ds4-gateway-deploy/current/tools/boot.sh, so the
+# The daemon points at ~/srv/ds4-gateway-deploy/current/tools/boot.sh, so the
 # version that boots is whatever `ds4ctl promote` last blessed — blue/green
 # deploys never change it. Boot is deterministic: the blue slot (:9001), with
 # the tailnet front door re-pointed to match, regardless of which color was

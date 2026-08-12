@@ -7,7 +7,7 @@
 | gateway | 127.0.0.1:9001 (blue) or :9002 (green) | one active at a time; find it with `ds4ctl status` or `tailscale serve status` |
 | ds4-server | 127.0.0.1:8001 (red) or :8002 (yellow) | supervised/adopted by the gateway — never start by hand |
 | tailscale serve | `https://<machine>.<tailnet>.ts.net` → active gateway | persists across reboots on its own |
-| releases | `~/dev/ds4-gateway-deploy/releases/<ts>-<sha>/` | `live` = serving now, `current` = boots (promote-gated) |
+| releases | `~/srv/ds4-gateway-deploy/releases/<ts>-<sha>/` | `live` = serving now, `current` = boots (promote-gated) |
 | shared state | `~/.local/state/ds4-gateway/` | state.json, pidfiles, weights.json, usage.jsonl, kv-<port>/, benchmarks/ |
 | logs | `<release>/logs/gateway.log`, `<release>/logs/ds4-server.log` | per-release |
 
@@ -18,7 +18,7 @@
 installed automatically), start manually:
 
 ```sh
-~/dev/ds4-gateway-deploy/current/tools/boot.sh   # or from the repo checkout
+~/srv/ds4-gateway-deploy/current/tools/boot.sh   # or from the repo checkout
 ```
 
 Check with `bin/ds4ctl status`. Note the daemon restarts a crashed gateway at
@@ -69,7 +69,7 @@ Lets Claude Code / Codex hand small sub-tasks to this machine instead of
 spending API quota. Register once, globally — no per-repo config:
 
 ```
-claude mcp add --scope user ds4 -- python3 ~/dev/ds4-gateway/tools/ds4_mcp.py
+claude mcp add --scope user ds4 -- python3 ~/repos/evintunador/ds4-gateway/tools/ds4_mcp.py
 ```
 
 Two tools appear in every repo: `ds4_ask` (one-shot: summarize a log, extract
@@ -115,12 +115,12 @@ clear message and `ds4_ask` is unaffected.
 
 ```sh
 bin/ds4ctl deploy          # blue/green: ship committed HEAD to the inactive color
-bin/ds4ctl deploy --release ~/dev/ds4-gateway-deploy/releases/<dir>   # rollback
+bin/ds4ctl deploy --release ~/srv/ds4-gateway-deploy/releases/<dir>   # rollback
 bin/ds4ctl swap-model      # red/yellow: two-phase model swap (edit config.toml first)
 bin/ds4ctl promote         # make the live release the boot version (manual by design)
 ```
 
-Release layout under `~/dev/ds4-gateway-deploy/`: `releases/<ts>-<sha>/`
+Release layout under `~/srv/ds4-gateway-deploy/`: `releases/<ts>-<sha>/`
 (full checkouts with their own venvs), `live` -> what serves traffic now,
 `current` -> what the LaunchDaemon will boot (moves ONLY on promote).
 A deploy that fails health checks leaves the old gateway untouched.
@@ -130,10 +130,10 @@ A deploy that fails health checks leaves the old gateway untouched.
 `config.toml [model]` selects between two engine modes (see the comments
 there for the mechanics and the revert path):
 
-- **DSpark mode** (2026-08-04): upstream engine (`~/dev/ds4-dspark`, branch
+- **DSpark mode** (2026-08-04): upstream engine (`~/repos/evintunador/ds4-dspark`, branch
   `dspark-serve` of the ds4_custom repo at upstream b7e9f00) plus the
   DeepSeek-released DSpark drafter
-  (`~/dev/ds4-gguf-0731/DeepSeek-V4-Flash-DSpark-support.gguf`, 5.6GB).
+  (`~/models/ds4-gguf-0731/DeepSeek-V4-Flash-DSpark-support.gguf`, 5.6GB).
   Single resident slot, no lane batching, no `/v1/slots` (admission
   deterministically allows 1 lane). Speculation engages only on
   `temperature<=0` requests; `tools/ds4_mcp.py` sends temperature 0.

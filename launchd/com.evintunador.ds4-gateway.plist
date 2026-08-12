@@ -9,7 +9,7 @@
     <string>com.evintunador.ds4-gateway</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/evintunador/dev/ds4-gateway-deploy/current/tools/boot.sh</string>
+        <string>/Users/evintunador/srv/ds4-gateway-deploy/current/tools/boot.sh</string>
     </array>
     <key>UserName</key>
     <string>evintunador</string>
@@ -32,8 +32,8 @@
     <key>ThrottleInterval</key>
     <integer>300</integer>
     <key>StandardOutPath</key>
-    <string>/Users/evintunador/dev/ds4-gateway-deploy/logs/boot.log</string>
+    <string>/Users/evintunador/srv/ds4-gateway-deploy/logs/boot.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/evintunador/dev/ds4-gateway-deploy/logs/boot.log</string>
+    <string>/Users/evintunador/srv/ds4-gateway-deploy/logs/boot.log</string>
 </dict>
 </plist>

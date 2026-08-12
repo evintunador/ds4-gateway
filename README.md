@@ -3,7 +3,7 @@
 Serves DeepSeek V4 Flash from this Mac to a handful of friends over
 Tailscale, with battery-aware gating, per-user fairness, zero-downtime
 deploys, and content-free usage metrics. The inference engine is a stock
-[antirez/ds4](https://github.com/antirez/ds4) checkout (`~/dev/ds4`, never
+[antirez/ds4](https://github.com/antirez/ds4) checkout (`~/repos/antirez/ds4`, never
 modified); everything here is the layer around it.
 
 ```
@@ -58,7 +58,7 @@ bin/ds4ctl bench               # TTFT / decode-rate / footprint benchmark, saved
 bin/ds4ctl deploy       # gateway blue/green: ship committed HEAD, zero downtime
 bin/ds4ctl swap-model   # model red/yellow: apply config.toml model changes, zero downtime
 bin/ds4ctl promote      # bless the live release as the boot version (manual on purpose)
-bin/ds4ctl deploy --release ~/dev/ds4-gateway-deploy/releases/<dir>   # rollback
+bin/ds4ctl deploy --release ~/srv/ds4-gateway-deploy/releases/<dir>   # rollback
 ```
 
 Deploys never change what boots; only `promote` moves the `current` symlink.
@@ -66,7 +66,7 @@ Deploys never change what boots; only `promote` moves the `current` symlink.
 ## If the Mac rebooted
 
 ```sh
-~/dev/ds4-gateway-deploy/current/tools/boot.sh
+~/srv/ds4-gateway-deploy/current/tools/boot.sh
 ```
 
 Or install the LaunchDaemon for automatic boot: `bin/ds4ctl install-daemon`
@@ -93,5 +93,5 @@ uv run python tools/simulate.py --duration 60   # live traffic simulator
 - Stage 4: generalize for other operators — strip anything specific to this
   machine/owner into config + setup docs.
 - v2: continuous batching in a fork of antirez/ds4 (clone to
-  `~/dev/ds4_custom`), or port the engine into exo; per-user in-RAM KV
+  `~/repos/evintunador/ds4_custom`), or port the engine into exo; per-user in-RAM KV
   sessions come with it.
