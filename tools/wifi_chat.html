@@ -1,0 +1,330 @@
+<!doctype html>
+<!-- Served by tools/wifi_share.py. Self-contained on purpose: guests may be on
+     a captive/offline network, so no external fonts/scripts/CDNs. Conversation
+     lives only in page memory (no localStorage of content), matching the
+     project's no-plaintext-retention ethos. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DeepSeek V4 Flash</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💬</text></svg>">
+<style>
+  :root {
+    --bg: #f5f5f4; --panel: #ffffff; --ink: #1c1917; --muted: #78716c;
+    --accent: #0f766e; --accent-ink: #ffffff; --border: #e7e5e4;
+    --user-bg: #0f766e; --user-ink: #ffffff; --err: #b91c1c; --err-bg: #fef2f2;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #171717; --panel: #262626; --ink: #e7e5e4; --muted: #a8a29e;
+      --accent: #2dd4bf; --accent-ink: #042f2e; --border: #404040;
+      --user-bg: #134e4a; --user-ink: #ccfbf1; --err: #fca5a5; --err-bg: #3f1d1d;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: baseline; gap: .6em; padding: .6em 1em;
+    border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  header h1 { font-size: 1em; margin: 0; }
+  header .sub { color: var(--muted); font-size: .8em; }
+  header button {
+    margin-left: auto; border: 1px solid var(--border); background: none;
+    color: var(--muted); border-radius: 6px; padding: .2em .7em; cursor: pointer;
+  }
+  #log {
+    flex: 1; overflow-y: auto; padding: 1em;
+    display: flex; flex-direction: column; gap: .8em;
+  }
+  .msg { max-width: min(46em, 92%); white-space: pre-wrap; word-wrap: break-word;
+         border-radius: 12px; padding: .55em .9em; }
+  .msg.user { align-self: flex-end; background: var(--user-bg); color: var(--user-ink); }
+  .msg.assistant { align-self: flex-start; background: var(--panel);
+                   border: 1px solid var(--border); }
+  .msg.error { align-self: center; background: var(--err-bg); color: var(--err);
+               font-size: .9em; text-align: center; }
+  .msg pre { background: rgba(125,125,125,.12); padding: .6em .8em; border-radius: 8px;
+             overflow-x: auto; white-space: pre; margin: .5em 0; font-size: .85em; }
+  .msg code { background: rgba(125,125,125,.12); border-radius: 4px;
+              padding: .05em .3em; font-size: .9em; }
+  .msg pre code { background: none; padding: 0; }
+  details.think { color: var(--muted); font-size: .85em; margin-bottom: .4em; }
+  details.think summary { cursor: pointer; user-select: none; }
+  details.think .body { white-space: pre-wrap; border-left: 2px solid var(--border);
+                        padding-left: .7em; margin-top: .3em; }
+  #status { align-self: flex-start; color: var(--muted); font-size: .85em;
+            padding: 0 .4em; display: none; }
+  form {
+    display: flex; gap: .6em; padding: .8em 1em;
+    padding-bottom: calc(.8em + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border); background: var(--panel);
+  }
+  textarea {
+    flex: 1; resize: none; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--bg); color: var(--ink); font: inherit; padding: .5em .8em;
+    max-height: 10em;
+  }
+  textarea:focus { outline: 2px solid var(--accent); border-color: transparent; }
+  form button {
+    border: none; border-radius: 10px; background: var(--accent);
+    color: var(--accent-ink); font: inherit; padding: 0 1.1em; cursor: pointer;
+  }
+  form button:disabled { opacity: .5; cursor: default; }
+  #overlay {
+    position: fixed; inset: 0; background: var(--bg); display: none;
+    align-items: center; justify-content: center; flex-direction: column; gap: 1em;
+  }
+  #overlay.show { display: flex; }
+  #overlay input { font: inherit; padding: .5em .8em; border-radius: 8px;
+                   border: 1px solid var(--border); background: var(--panel);
+                   color: var(--ink); text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">DeepSeek V4 Flash</h1>
+  <span class="sub" id="subtitle">local model</span>
+  <button id="newchat" type="button">new chat</button>
+</header>
+<div id="log">
+  <div class="msg assistant">Hi! You're chatting with DeepSeek V4 Flash running
+locally on this machine — nothing leaves the room. Long pauses usually mean
+someone else's request is ahead of yours; it runs one at a time.</div>
+  <div id="status"></div>
+</div>
+<form id="form">
+  <textarea id="input" rows="1" placeholder="Message…" autocomplete="off"></textarea>
+  <button id="send" type="submit">Send</button>
+</form>
+<div id="overlay">
+  <div>This share needs an access code</div>
+  <input id="codein" type="text" placeholder="access code" autocapitalize="off">
+  <div class="sub" id="codemsg" style="color:var(--err)"></div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const log = $("log"), input = $("input"), sendBtn = $("send"), status_ = $("status");
+
+let model = "deepseek-v4-flash";
+let code = localStorage.getItem("ds4-share-code") || "";
+let messages = [];          // OpenAI-style [{role, content}]
+let controller = null;      // AbortController while streaming
+
+const FRIENDLY = {
+  battery_gated: "The host laptop is on battery right now — it only serves guests while charging. Try again once it's plugged in.",
+  manually_disabled: "The model is switched off on the host machine right now. Try again later.",
+  model_loading: "The model is still loading into memory (it's 81GB…). Try again in a minute.",
+  model_stopped: "The model isn't running on the host machine right now.",
+  queue_full: "You already have several requests waiting — give the earlier ones a moment.",
+  queue_timeout: "The queue was too long and your request timed out. Try again.",
+  upstream_error: "The model hit an internal error. Try again.",
+  gateway_unreachable: "The host's model service isn't running. Flag down whoever owns this machine.",
+  share_code_required: "Access code needed.",
+};
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+// Escape, then apply a deliberately tiny markdown subset (fences, inline
+// code, bold). Escaping first makes the innerHTML below safe.
+function render(target, text) {
+  const esc = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  let html = esc.replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)(```|$)/g,
+                         (_, lang, body) => "<pre><code>" + body + "</code></pre>");
+  html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  html = html.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  target.innerHTML = html;
+}
+
+function addMsg(cls, text) {
+  const m = el("div", "msg " + cls);
+  if (text) render(m, text);
+  log.insertBefore(m, status_);
+  m.scrollIntoView({block: "end"});
+  return m;
+}
+
+function setStatus(text) {
+  status_.textContent = text || "";
+  status_.style.display = text ? "block" : "none";
+  if (text) status_.scrollIntoView({block: "end"});
+}
+
+function friendly(err) {
+  if (!err) return "Something went wrong. Try again.";
+  return FRIENDLY[err.code] || err.message || "Something went wrong. Try again.";
+}
+
+async function apiHeaders() {
+  const h = {"Content-Type": "application/json"};
+  if (code) h["X-Share-Code"] = code;
+  return h;
+}
+
+function needCode(msg) {
+  localStorage.removeItem("ds4-share-code");
+  code = "";
+  $("codemsg").textContent = msg || "";
+  $("overlay").classList.add("show");
+  $("codein").focus();
+}
+
+$("codein").addEventListener("keydown", e => {
+  if (e.key !== "Enter") return;
+  code = $("codein").value.trim();
+  localStorage.setItem("ds4-share-code", code);
+  $("overlay").classList.remove("show");
+  init();
+});
+
+async function init() {
+  try {
+    const info = await (await fetch("/share/info")).json();
+    model = info.model || model;
+    $("subtitle").textContent = "running locally on " + (info.host || "this machine");
+    if (info.code_required && !code) return needCode();
+    // Best-effort: ask the gateway for the real model id (may 503 on battery).
+    const r = await fetch("/v1/models", {headers: await apiHeaders()});
+    if (r.status === 401) return needCode("wrong code");
+    if (r.ok) {
+      const data = (await r.json()).data;
+      if (data && data.length) model = data[0].id;
+    }
+  } catch (e) { /* page still works; errors surface on first send */ }
+}
+
+async function send(text) {
+  messages.push({role: "user", content: text});
+  addMsg("user", text);
+  input.value = "";
+  input.style.height = "auto";
+  sendBtn.textContent = "Stop";
+  controller = new AbortController();
+  setStatus("waiting for the model… (requests run one at a time)");
+
+  const asst = addMsg("assistant");
+  let think = null, thinkBody = null;
+  let reasoning = "", content = "";
+
+  const paint = () => {
+    if (reasoning && !think) {
+      think = el("details", "think");
+      think.appendChild(el("summary", "", "thinking…"));
+      thinkBody = el("div", "body");
+      think.appendChild(thinkBody);
+      think.open = true;
+      asst.appendChild(think);
+      asst.appendChild(el("div", "content"));
+    }
+    if (think) {
+      thinkBody.textContent = reasoning;
+      if (content && think.open) { think.open = false; think.querySelector("summary").textContent = "thought for a bit"; }
+      render(asst.querySelector(".content"), content);
+    } else {
+      render(asst, content);
+    }
+    const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 120;
+    if (nearBottom) log.scrollTop = log.scrollHeight;
+  };
+
+  try {
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: await apiHeaders(),
+      signal: controller.signal,
+      body: JSON.stringify({model, messages, stream: true}),
+    });
+    if (r.status === 401) { asst.remove(); messages.pop(); return needCode("wrong code"); }
+    if (!r.ok) {
+      let err = null;
+      try { err = (await r.json()).error; } catch (e) {}
+      asst.remove();
+      messages.pop();          // let the user resend the same text
+      addMsg("error", friendly(err));
+      return;
+    }
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      const events = buf.split("\n\n");
+      buf = events.pop();
+      for (const ev of events) {
+        for (const line of ev.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (data === "[DONE]") continue;
+          let delta;
+          try { delta = JSON.parse(data).choices[0].delta || {}; } catch (e) { continue; }
+          if (delta.reasoning_content) reasoning += delta.reasoning_content;
+          if (delta.content) content += delta.content;
+        }
+        setStatus("");
+        paint();
+      }
+    }
+    if (!content && !reasoning) {
+      asst.remove(); messages.pop();
+      addMsg("error", "The model returned nothing. Try again.");
+    } else {
+      messages.push({role: "assistant", content});
+      if (think && think.open) { think.open = false; think.querySelector("summary").textContent = "thought for a bit"; }
+    }
+  } catch (e) {
+    if (e.name === "AbortError") {
+      if (content) messages.push({role: "assistant", content});
+      else { asst.remove(); messages.pop(); }
+    } else {
+      asst.remove(); messages.pop();
+      addMsg("error", "Connection lost — is the host machine still on this network?");
+    }
+  } finally {
+    controller = null;
+    sendBtn.textContent = "Send";
+    setStatus("");
+  }
+}
+
+$("form").addEventListener("submit", e => {
+  e.preventDefault();
+  if (controller) { controller.abort(); return; }   // Stop button
+  const text = input.value.trim();
+  if (text) send(text);
+});
+input.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    $("form").requestSubmit();
+  }
+});
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 160) + "px";
+});
+$("newchat").addEventListener("click", () => {
+  if (controller) controller.abort();
+  messages = [];
+  while (log.firstChild !== status_) log.removeChild(log.firstChild);
+  addMsg("assistant", "Fresh chat. What's on your mind?");
+});
+
+init();
+</script>
+</body>
+</html>

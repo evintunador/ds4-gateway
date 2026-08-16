@@ -37,6 +37,15 @@ When the server says no, it means it:
 Conversations are never written to disk as text; see the data-retention
 section of [docs/DESIGN.md](docs/DESIGN.md).
 
+## For guests on the same wifi (no tailnet)
+
+The owner can run `bin/ds4ctl share` to serve a browser chat UI to whoever
+is on the current wifi network, at `http://ds4.local:8080` (or the printed
+IP URL). Guests are identified per device (`wifi:<ip>`), fair-queued below
+the owner, and battery-gated; the gateway itself stays loopback-only. See
+"Sharing a chat UI on the local wifi" in
+[docs/OPERATIONS.md](docs/OPERATIONS.md).
+
 ## Everyday commands (owner)
 
 `bin/ds4ctl` is symlinked at `~/.local/bin/ds4ctl` (already on PATH), so

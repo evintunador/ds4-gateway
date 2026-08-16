@@ -211,11 +211,16 @@ def main():
     wts.add_argument("weight", nargs="?", type=float)
     wts.add_argument("--clear", action="store_true")
     sub.add_parser("bench")  # extra args pass through to tools/bench.py
+    sub.add_parser("share")  # extra args pass through to tools/wifi_share.py
     args, extra = ap.parse_known_args()
-    if extra and args.cmd not in ("deploy", "bench"):
+    if extra and args.cmd not in ("deploy", "bench", "share"):
         ap.error(f"unrecognized arguments: {' '.join(extra)}")
 
     repo = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    if args.cmd == "share":
+        # stdlib-only tool, same 3.9 rule as this script: no uv env needed
+        os.execvp(sys.executable, [sys.executable,
+                                   os.path.join(repo, "tools", "wifi_share.py"), *extra])
     if args.cmd == "bench":
         os.execvp("uv", ["uv", "run", "--project", repo, "python",
                          os.path.join(repo, "tools", "bench.py"), *extra])

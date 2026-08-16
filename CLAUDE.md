@@ -37,8 +37,15 @@ Non-obvious invariants (each has broken something at least once):
   in rejection bodies is read by models, not humans; keep it imperative.
 - `tools/ds4_mcp.py` is launched by MCP clients outside the uv env: stdlib
   only, same 3.9 rule as `ds4ctl`.
+- `tools/wifi_share.py` (`ds4ctl share`) is the ONLY thing allowed to bind a
+  non-loopback address, and it must build its proxy headers from scratch —
+  the gateway trusts identity headers from loopback, so forwarding anything
+  a LAN guest sent would let them impersonate the owner. Guests are stamped
+  `wifi:<ip>`, never owner, even from localhost. Same stdlib/3.9 rule.
 
 Testing without touching the 81GB model: `tests/test_e2e.py` (mock),
 `tests/test_lifecycle.py` (fake ds4-server incl. swaps/watchdog),
-`tests/test_mcp.py` (MCP server over real stdio). Pipe test output to a file —
+`tests/test_mcp.py` (MCP server over real stdio),
+`tests/test_wifi_share.py` (LAN front door: identity stamping, spoof
+stripping, path whitelist, access code). Pipe test output to a file —
 spawned gateways inherit stdout and can hang a pipe.

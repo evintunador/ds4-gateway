@@ -111,6 +111,43 @@ clear message and `ds4_ask` is unaffected.
    `config.toml` (key = their tailscale login, e.g. `"alice@github" = 2`)
    and restart the gateway.
 
+## Sharing a chat UI on the local wifi
+
+For people physically nearby who are NOT on the tailnet (a coworking space,
+a hackathon table, guests at home):
+
+```sh
+bin/ds4ctl share                     # open to everyone on this wifi
+bin/ds4ctl share --code sesame       # require an access code
+bin/ds4ctl share --port 8080 --name ds4   # defaults shown
+```
+
+It prints the links to hand out: `http://ds4.local:8080` (Bonjour,
+advertised while the tool runs and re-registered when the network/IP
+changes), `http://<hostname>.local:8080`, and the raw `http://<ip>:8080`
+(the one that always works on Android — mDNS in Android browsers is
+unreliable). Guests get a self-contained streaming chat page; nothing is
+installed on their device and no external assets are loaded. Ctrl-C stops
+sharing instantly; the gateway itself is untouched.
+
+How it holds the security model together (see DESIGN.md "Identity model"):
+the gateway keeps binding 127.0.0.1 — `tools/wifi_share.py` is a separate
+LAN-bound front door that proxies ONLY `POST /v1/chat/completions` and
+`GET /v1/models` to the gateway over loopback. It builds proxy headers from
+scratch (guest-supplied `Tailscale-User-Login` / `X-DS4-Client` /
+`X-Forwarded-For` are dropped, so guests cannot impersonate the owner or
+tailnet users) and stamps each guest `wifi:<their LAN IP>`: a normal
+non-owner identity — default fairness weight 1, per-device queue caps, and
+battery-gated like any other non-owner, so a room full of guests cannot
+drain the battery. `/admin/*` and `/v1/slots` are not reachable through it.
+`usage.jsonl` and `ds4ctl stats` show guests under `wifi:<ip>`.
+
+Caveats: anyone on the wifi can chat unless you set `--code` (worth doing
+on networks you don't control); guests share the same serial backend and
+queue behind tailnet users of equal weight; AP/client isolation on some
+guest networks blocks device-to-device traffic entirely — nothing to be
+done about that from here.
+
 ## Deploys and swaps (stage 2)
 
 ```sh
